@@ -180,7 +180,7 @@ describe('timbalConfigRefresh endpoint', () => {
     expect(projectFetchCount()).toBe(1); // warmed
   });
 
-  test('concurrent refreshPlatformConfig calls single-flight (hooks/warm once)', async () => {
+  test('concurrent calls share one refresh, plus one more pass for those that joined', async () => {
     const { timbal, runtimeFetchCount, projectFetchCount } = makeTimbal(() => []);
     let hookRuns = 0;
     registerConfigRefreshHook('test-hook', () => {
@@ -192,46 +192,85 @@ describe('timbalConfigRefresh endpoint', () => {
       refreshPlatformConfig({ timbal }),
       refreshPlatformConfig({ timbal }),
     ]);
-    expect(hookRuns).toBe(1);
-    expect(runtimeFetchCount()).toBe(1);
-    expect(projectFetchCount()).toBe(1);
+    // The second and third calls joined the first, and share one extra pass.
+    expect(hookRuns).toBe(2);
+    expect(runtimeFetchCount()).toBe(2);
+    expect(projectFetchCount()).toBe(2);
+
+    // A later call starts a refresh of its own.
+    await refreshPlatformConfig({ timbal });
+    expect(hookRuns).toBe(3);
   });
 
-  test('a refresh that joins one in flight still evicts: the next lookup re-fetches', async () => {
+  test('a refresh that joins one in flight evicts at once: the next lookup re-fetches', async () => {
     let specs: ProjectChannelSpec[] = [
       { provider: 'telegram', workforce: 'old', credentials: { token: '1:x' } },
     ];
+    let holding = true;
     let open!: () => void;
     const gate = new Promise<void>(resolve => (open = resolve));
     const { timbal, runtimeFetchCount, projectFetchCount } = makeTimbal(
       () => specs,
-      () => gate
+      () => (holding ? gate : undefined)
     );
     const env = { TIMBAL_PROJECT_ID: '248' };
     const app = new Elysia().use(timbalConfigRefresh({ timbal }));
-    let hookRuns = 0;
-    registerConfigRefreshHook('test-hook', () => {
-      hookRuns += 1;
+    const seen: string[][] = [];
+    registerConfigRefreshHook('test-hook', async () => {
+      seen.push((await resolveChannelBindings(timbal, { env })).map(b => b.workforce));
     });
 
-    // A refresh starts; its warm fetch reads the config before the change.
+    // A refresh starts; its warm fetch reads the config before the change,
+    // and its answer is held.
     expect((await post(app, 'svc-secret')).status).toBe(202);
     expect(runtimeFetchCount()).toBe(1);
-    // The change lands, and its push joins the running refresh. Both pushes
-    // are answered at once, while the warm fetch is still held.
+    // The change lands, and its push joins the running refresh: answered at once.
     specs = [{ provider: 'telegram', workforce: 'new', credentials: { token: '1:x' } }];
+    holding = false;
     expect((await post(app, 'svc-secret')).status).toBe(202);
-    expect(hookRuns).toBe(0);
 
-    open();
-    await settle();
-    expect(hookRuns).toBe(1); // joined, not run twice
-    // The warm fetch's old config was not cached: the lookup fetches again.
+    // The old warm fetch is still held, yet a lookup now fetches the new config.
     expect((await resolveChannelBindings(timbal, { env })).map(b => b.workforce)).toEqual(['new']);
     expect(runtimeFetchCount()).toBe(2);
     // Same for the project payload.
     await getCachedProject(timbal);
     expect(projectFetchCount()).toBe(2);
+    expect(seen).toEqual([]);
+
+    // Released, the old fetch writes nothing: both passes' hooks see the
+    // new config, and the extra pass warms it.
+    open();
+    await settle();
+    expect(seen).toEqual([['new'], ['new']]);
+    expect(runtimeFetchCount()).toBe(3);
+    expect(projectFetchCount()).toBe(3);
+  });
+
+  test('a push that lands while the hooks run gets one more pass: the hooks see the change', async () => {
+    let specs: ProjectChannelSpec[] = [
+      { provider: 'telegram', workforce: 'old', credentials: { token: '1:x' } },
+    ];
+    const { timbal } = makeTimbal(() => specs);
+    const env = { TIMBAL_PROJECT_ID: '248' };
+    const app = new Elysia().use(timbalConfigRefresh({ timbal }));
+    let releaseHook!: () => void;
+    const hookGate = new Promise<void>(resolve => (releaseHook = resolve));
+    // Like the channels hook that provisions webhooks: reads the bindings.
+    const seen: string[][] = [];
+    registerConfigRefreshHook('provision', async () => {
+      seen.push((await resolveChannelBindings(timbal, { env })).map(b => b.workforce));
+      if (seen.length === 1) await hookGate;
+    });
+
+    expect((await post(app, 'svc-secret')).status).toBe(202);
+    await settle();
+    expect(seen).toEqual([['old']]); // the first pass's hook is still running
+
+    specs = [{ provider: 'telegram', workforce: 'new', credentials: { token: '1:x' } }];
+    expect((await post(app, 'svc-secret')).status).toBe(202);
+    releaseHook();
+    await settle();
+    expect(seen).toEqual([['old'], ['new']]);
   });
 
   test('timbalAuth + explicit timbalConfigRefresh does not double-run hooks', async () => {

@@ -38,7 +38,8 @@ export interface TimbalConfigRefreshOptions {
  * plugin only when the host skips auth. A transitional `.use(timbalAuth())
  * .use(timbalConfigRefresh())` is safe: the path-scoped plugin `name` lets
  * Elysia dedupe the route, and `refreshPlatformConfig` single-flights the
- * work if two handlers somehow both fire.
+ * work if two handlers somehow both fire (a call that lands while a refresh
+ * runs adds at most one more pass).
  *
  * ```ts
  * new Elysia()

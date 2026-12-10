@@ -54,9 +54,16 @@ export interface RefreshPlatformConfigOptions {
  * In-flight refresh, if any. Concurrent callers (e.g. a transitional app that
  * still mounts both `timbalAuth()`'s built-in refresh and an explicit
  * `timbalConfigRefresh()`, or a platform that double-fires) join this promise
- * instead of re-running warm / hooks.
+ * instead of starting a refresh of their own.
  */
 let inFlight: Promise<void> | null = null;
+
+/**
+ * Options of the latest call that joined the running refresh, or `null`:
+ * when set, the refresh runs one more pass with them once its current pass
+ * is done.
+ */
+let again: RefreshPlatformConfigOptions | null = null;
 
 /** Clear both platform-config caches; fetches already running no longer write to them. */
 function evictPlatformConfig(): void {
@@ -64,46 +71,64 @@ function evictPlatformConfig(): void {
   clearRuntimeChannelsCache();
 }
 
+/** One refresh pass: evict, warm, then run the hooks. */
+async function refreshPass(options: RefreshPlatformConfigOptions): Promise<void> {
+  evictPlatformConfig();
+
+  const { timbal } = options;
+  if (timbal && options.warm !== false) {
+    await Promise.allSettled([getCachedProject(timbal), getCachedRuntimeChannels(timbal)]);
+  }
+
+  for (const hook of hooks.values()) {
+    try {
+      await hook();
+    } catch {
+      /* refresh must never take the app down */
+    }
+  }
+}
+
 /**
  * Evict every cached platform-config fetch (project payload — auth gate
  * topology and `project.channels` — plus the runtime channels/credentials
  * payload), optionally warm them, then run registered hooks.
  *
- * Concurrent calls are single-flighted: the second joins the first's promise
- * rather than re-running warm and hooks, but evicts first. It may announce
- * a change the running refresh started too early to see: that refresh's
- * warm fetch can predate the change, and without a fresh eviction it would
- * fill the caches with the old config. Evicting bumps the caches'
- * generations, so that fetch no longer writes, and the next lookup fetches
- * anew. Hook and warm failures are swallowed — refresh is an optimization
- * on top of the TTL, it must never take the app down.
+ * Concurrent calls are single-flighted: a call that finds a refresh running
+ * joins it. Such a call may announce a change the running pass started too
+ * early to see: its warm fetch, or its hooks (Telegram `setWebhook` for a
+ * channel just added), can predate the change. So the joining call evicts
+ * at once, bumping the caches' generations so that fetch no longer writes
+ * and the next lookup fetches anew, and the refresh runs one more pass
+ * (evict, warm, hooks) when the current one is done. Every call that joins
+ * during one pass shares that one extra pass, and its promise settles once
+ * the extra pass is done. Hook and warm failures are swallowed — refresh is
+ * an optimization on top of the TTL, it must never take the app down.
  */
 export async function refreshPlatformConfig(
   options: RefreshPlatformConfigOptions = {}
 ): Promise<void> {
   if (inFlight) {
     evictPlatformConfig();
+    again = options;
     return inFlight;
   }
 
-  inFlight = (async () => {
-    evictPlatformConfig();
-
-    const { timbal } = options;
-    if (timbal && options.warm !== false) {
-      await Promise.allSettled([getCachedProject(timbal), getCachedRuntimeChannels(timbal)]);
-    }
-
-    for (const hook of hooks.values()) {
-      try {
-        await hook();
-      } catch {
-        /* refresh must never take the app down */
+  const run = async (): Promise<void> => {
+    try {
+      let pass: RefreshPlatformConfigOptions | null = options;
+      while (pass) {
+        again = null;
+        await refreshPass(pass);
+        pass = again;
       }
+    } finally {
+      // Cleared in the same step that sees no call joined the last pass, so
+      // no call can join a refresh that has already decided to stop.
+      again = null;
+      inFlight = null;
     }
-  })().finally(() => {
-    inFlight = null;
-  });
-
+  };
+  inFlight = run();
   return inFlight;
 }
