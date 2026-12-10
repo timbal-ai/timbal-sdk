@@ -490,4 +490,77 @@ describe('hooks that ask for a refresh', () => {
       clearConfigRefreshHooks();
     }
   });
+
+  test('a hook that awaits work it started, which asks for a refresh, is not blocked', async () => {
+    let runs = 0;
+    registerConfigRefreshHook('awaits-task', async () => {
+      runs += 1;
+      if (runs === 1) {
+        // The hook is still running while the task asks: the task must not wait for the hook.
+        await (async () => {
+          await Promise.resolve();
+          await refreshPlatformConfig();
+        })();
+      }
+    });
+
+    expect(await within(refreshPlatformConfig())).toBe('settled');
+    await settle();
+    expect(runs).toBe(2);
+  });
+
+  test('work a hook leaves running waits for the pass it asks for, like any caller', async () => {
+    const events: string[] = [];
+    let fireTask!: () => void;
+    const taskTrigger = new Promise<void>(resolve => (fireTask = resolve));
+    releases.push(fireTask);
+    let releaseB!: () => void;
+    const bGate = new Promise<void>(resolve => (releaseB = resolve));
+    releases.push(releaseB);
+    let task: Promise<void> | undefined;
+    let runsA = 0;
+    let runsB = 0;
+    registerConfigRefreshHook('a', () => {
+      runsA += 1;
+      events.push(`a ${runsA}`);
+      // Started by the hook, left running after it returns.
+      if (runsA === 1) {
+        task = (async () => {
+          await taskTrigger;
+          events.push('task asks for a refresh');
+          await refreshPlatformConfig();
+          events.push('task resumed');
+        })();
+      }
+    });
+    registerConfigRefreshHook('b', async () => {
+      runsB += 1;
+      events.push(`b ${runsB} start`);
+      if (runsB === 1) await bGate;
+      events.push(`b ${runsB} end`);
+    });
+
+    void refreshPlatformConfig();
+    await settle();
+    expect(events).toEqual(['a 1', 'b 1 start']); // hook A returned; hook B is held
+
+    fireTask();
+    await settle();
+    // Hook A has settled: the task waits for the pass it queued.
+    expect(events).toEqual(['a 1', 'b 1 start', 'task asks for a refresh']);
+
+    releaseB();
+    await settle();
+    expect(events).toEqual([
+      'a 1',
+      'b 1 start',
+      'task asks for a refresh',
+      'b 1 end',
+      'a 2',
+      'b 2 start',
+      'b 2 end',
+      'task resumed',
+    ]);
+    await task;
+  });
 });
