@@ -50,31 +50,18 @@ export interface RefreshPlatformConfigOptions {
   warm?: boolean;
 }
 
-/**
- * In-flight refresh, if any. Concurrent callers (e.g. a transitional app that
- * still mounts both `timbalAuth()`'s built-in refresh and an explicit
- * `timbalConfigRefresh()`, or a platform that double-fires) join this promise
- * instead of starting a refresh of their own.
- */
-let inFlight: Promise<void> | null = null;
-
-/**
- * Options of the latest call that joined the running refresh, or `null`:
- * when set, the refresh runs one more pass with them once its current pass
- * is done.
- */
-let again: RefreshPlatformConfigOptions | null = null;
-
 /** Clear both platform-config caches; fetches already running no longer write to them. */
 function evictPlatformConfig(): void {
   clearProjectAuthConfigCache();
   clearRuntimeChannelsCache();
 }
 
-/** One refresh pass: evict, warm, then run the hooks. */
+/**
+ * One refresh pass: warm the caches, then run the hooks. Eviction is not
+ * part of it: each call evicts once, when it arrives (see
+ * {@link refreshPlatformConfig}).
+ */
 async function refreshPass(options: RefreshPlatformConfigOptions): Promise<void> {
-  evictPlatformConfig();
-
   const { timbal } = options;
   if (timbal && options.warm !== false) {
     await Promise.allSettled([getCachedProject(timbal), getCachedRuntimeChannels(timbal)]);
@@ -89,46 +76,77 @@ async function refreshPass(options: RefreshPlatformConfigOptions): Promise<void>
   }
 }
 
+/** A pass waiting for the running one to end, shared by every call that arrived meanwhile. */
+interface QueuedPass {
+  /** The latest of those calls' options. */
+  options: RefreshPlatformConfigOptions;
+  /** Settles as that pass does. */
+  done: Promise<void>;
+  /** Settle {@link done} as `pass` does. */
+  follow(pass: Promise<void>): void;
+}
+
+/**
+ * The pass running now, if any. Concurrent callers (e.g. a transitional app
+ * that still mounts both `timbalAuth()`'s built-in refresh and an explicit
+ * `timbalConfigRefresh()`, or a platform that double-fires) don't start a
+ * pass of their own: they share the {@link queued} one.
+ */
+let running: Promise<void> | null = null;
+/** The pass to run once {@link running} ends, if any call arrived during it. */
+let queued: QueuedPass | null = null;
+
+/** Start a pass; when it ends, start the queued one, if any, in the same step. */
+function startPass(options: RefreshPlatformConfigOptions): Promise<void> {
+  const pass = (async () => {
+    try {
+      await refreshPass(options);
+    } finally {
+      // In the same step as the check, so a call that arrives later finds
+      // the next pass running (and queues behind it) or none.
+      const next = queued;
+      queued = null;
+      running = null;
+      if (next) next.follow(startPass(next.options));
+    }
+  })();
+  running = pass;
+  return pass;
+}
+
 /**
  * Evict every cached platform-config fetch (project payload — auth gate
  * topology and `project.channels` — plus the runtime channels/credentials
- * payload), optionally warm them, then run registered hooks.
+ * payload), warm them (optional), then run registered hooks.
  *
- * Concurrent calls are single-flighted: a call that finds a refresh running
- * joins it. Such a call may announce a change the running pass started too
- * early to see: its warm fetch, or its hooks (Telegram `setWebhook` for a
- * channel just added), can predate the change. So the joining call evicts
- * at once, bumping the caches' generations so that fetch no longer writes
- * and the next lookup fetches anew, and the refresh runs one more pass
- * (evict, warm, hooks) when the current one is done. Every call that joins
- * during one pass shares that one extra pass, and its promise settles once
- * the extra pass is done. Hook and warm failures are swallowed — refresh is
- * an optimization on top of the TTL, it must never take the app down.
+ * Every call evicts at once, when it arrives, and only then: its push
+ * announces a change, and bumping the caches' generations keeps a fetch
+ * that started before it from writing, so the next lookup fetches anew.
+ * Whatever is cached after that was fetched after the push, and is kept.
+ *
+ * Passes (warm, hooks) don't overlap. A call that arrives while one runs
+ * may announce a change that pass started too early to see (its warm
+ * fetch, or its hooks: Telegram `setWebhook` for a channel just added), so
+ * one more pass runs when it ends. Every call that arrives during one pass
+ * shares that next pass, run with the latest call's options, and its
+ * promise settles when that pass is done, whatever comes after. Hook and
+ * warm failures are swallowed — refresh is an optimization on top of the
+ * TTL, it must never take the app down.
  */
 export async function refreshPlatformConfig(
   options: RefreshPlatformConfigOptions = {}
 ): Promise<void> {
-  if (inFlight) {
-    evictPlatformConfig();
-    again = options;
-    return inFlight;
-  }
+  evictPlatformConfig();
+  if (!running) return startPass(options);
 
-  const run = async (): Promise<void> => {
-    try {
-      let pass: RefreshPlatformConfigOptions | null = options;
-      while (pass) {
-        again = null;
-        await refreshPass(pass);
-        pass = again;
-      }
-    } finally {
-      // Cleared in the same step that sees no call joined the last pass, so
-      // no call can join a refresh that has already decided to stop.
-      again = null;
-      inFlight = null;
-    }
-  };
-  inFlight = run();
-  return inFlight;
+  if (queued) {
+    queued.options = options;
+  } else {
+    let follow!: (pass: Promise<void>) => void;
+    const done = new Promise<void>(resolve => {
+      follow = resolve;
+    });
+    queued = { options, done, follow };
+  }
+  return queued.done;
 }

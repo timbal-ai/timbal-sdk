@@ -26,7 +26,10 @@ const settle = () => new Promise(r => setTimeout(r, 10));
 let counter = 0;
 function makeTimbal(
   runtime: () => ProjectChannelSpec[],
-  /** Holds every fetch's answer until it resolves (the config is read when the fetch starts). */
+  /**
+   * Holds every fetch's answer until it resolves, or fails the fetch when it
+   * rejects (the config is read when the fetch starts).
+   */
   hold?: () => Promise<void> | undefined
 ) {
   const projectId = `refresh-proj-${++counter}`;
@@ -55,10 +58,15 @@ function makeTimbal(
   };
 }
 
-afterEach(() => {
+/** Releases for whatever a test holds open: a test that fails early must not leave a refresh running. */
+const releases: Array<() => void> = [];
+
+afterEach(async () => {
+  clearConfigRefreshHooks();
+  for (const release of releases.splice(0)) release();
+  await settle();
   clearRuntimeChannelsCache();
   clearProjectAuthConfigCache();
-  clearConfigRefreshHooks();
 });
 
 describe('getCachedRuntimeChannels', () => {
@@ -209,6 +217,7 @@ describe('timbalConfigRefresh endpoint', () => {
     let holding = true;
     let open!: () => void;
     const gate = new Promise<void>(resolve => (open = resolve));
+    releases.push(open);
     const { timbal, runtimeFetchCount, projectFetchCount } = makeTimbal(
       () => specs,
       () => (holding ? gate : undefined)
@@ -238,12 +247,86 @@ describe('timbalConfigRefresh endpoint', () => {
     expect(seen).toEqual([]);
 
     // Released, the old fetch writes nothing: both passes' hooks see the
-    // new config, and the extra pass warms it.
+    // new config, and the extra pass keeps what was fetched after the push.
     open();
     await settle();
     expect(seen).toEqual([['new'], ['new']]);
-    expect(runtimeFetchCount()).toBe(3);
-    expect(projectFetchCount()).toBe(3);
+    expect(runtimeFetchCount()).toBe(2);
+    expect(projectFetchCount()).toBe(2);
+  });
+
+  test('the extra pass keeps config fetched after the push, even if the platform then fails', async () => {
+    let specs: ProjectChannelSpec[] = [
+      { provider: 'telegram', workforce: 'old', credentials: { token: '1:x' } },
+    ];
+    let down = false;
+    const { timbal } = makeTimbal(
+      () => specs,
+      () => (down ? Promise.reject(new TimbalApiError('platform down', 503)) : undefined)
+    );
+    const env = { TIMBAL_PROJECT_ID: '248' };
+    const app = new Elysia().use(timbalConfigRefresh({ timbal }));
+    let releaseHook!: () => void;
+    const hookGate = new Promise<void>(resolve => (releaseHook = resolve));
+    releases.push(releaseHook);
+    const seen: string[][] = [];
+    registerConfigRefreshHook('provision', async () => {
+      seen.push((await resolveChannelBindings(timbal, { env })).map(b => b.workforce));
+      if (seen.length === 1) await hookGate;
+    });
+
+    // A refresh runs; its hook is still busy when the change and its push land.
+    expect((await post(app, 'svc-secret')).status).toBe(202);
+    await settle();
+    specs = [{ provider: 'telegram', workforce: 'new', credentials: { token: '1:x' } }];
+    expect((await post(app, 'svc-secret')).status).toBe(202);
+    // A request fetches the new config, then the platform becomes unreachable.
+    expect((await resolveChannelBindings(timbal, { env })).map(b => b.workforce)).toEqual(['new']);
+    await getCachedProject(timbal);
+    down = true;
+
+    // The extra pass doesn't evict again: what was fetched after the push stays.
+    releaseHook();
+    await settle();
+    expect(seen).toEqual([['old'], ['new']]);
+    expect((await resolveChannelBindings(timbal, { env })).map(b => b.workforce)).toEqual(['new']);
+    await expect(getCachedProject(timbal)).resolves.toMatchObject({ name: 'p' });
+  });
+
+  test('a call settles when the pass that covers it is done, not later ones', async () => {
+    const gates: Array<() => void> = [];
+    registerConfigRefreshHook(
+      'test-hook',
+      () =>
+        new Promise<void>(resolve => {
+          gates.push(resolve);
+          releases.push(resolve);
+        })
+    );
+    const settled: string[] = [];
+    const call = (name: string) => {
+      void refreshPlatformConfig().then(() => {
+        settled.push(name);
+      });
+    };
+
+    call('first'); // pass 1
+    await settle();
+    call('during pass 1'); // covered by pass 2
+    gates[0]!();
+    await settle();
+    expect(gates).toHaveLength(2); // pass 2 is running
+    expect(settled).toEqual(['first']);
+
+    call('during pass 2'); // covered by pass 3
+    gates[1]!();
+    await settle();
+    expect(gates).toHaveLength(3); // pass 3 is running, and stays open
+    expect(settled).toEqual(['first', 'during pass 1']);
+
+    gates[2]!();
+    await settle();
+    expect(settled).toEqual(['first', 'during pass 1', 'during pass 2']);
   });
 
   test('a push that lands while the hooks run gets one more pass: the hooks see the change', async () => {
@@ -255,6 +338,7 @@ describe('timbalConfigRefresh endpoint', () => {
     const app = new Elysia().use(timbalConfigRefresh({ timbal }));
     let releaseHook!: () => void;
     const hookGate = new Promise<void>(resolve => (releaseHook = resolve));
+    releases.push(releaseHook);
     // Like the channels hook that provisions webhooks: reads the bindings.
     const seen: string[][] = [];
     registerConfigRefreshHook('provision', async () => {
