@@ -1850,5 +1850,8 @@ describe('whatsapp adapter (platform-routed)', () => {
     const [unscoped] = adapter.parse(platformSigned(envelope));
     expect(unscoped).toBeDefined();
     expect(unscoped!.scope).toBeUndefined();
+    // The adapter itself names the number it answers from: session
+    // continuity falls back to it for such events.
+    expect(adapter.scope).toBe(WA_PHONE_ID);
   });
 });

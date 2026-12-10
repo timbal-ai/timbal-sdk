@@ -472,12 +472,13 @@ export function timbalChannels(options: TimbalChannelsOptions = {}): any {
 
       // One conversation per agent, channel, business number (WhatsApp
       // `scope`) and end user: the same person writing to two numbers, or
-      // to two agents, gets separate threads. A JSON tuple, so no field's
-      // own `:` can make two keys collide.
+      // to two agents, gets separate threads. A message that names no
+      // number belongs to the one its binding answers from. A JSON tuple,
+      // so no field's own `:` can make two keys collide.
       const sessionKey = JSON.stringify([
         binding.workforce,
         event.provider,
-        event.scope ?? '',
+        event.scope ?? binding.adapter.scope ?? '',
         event.conversationId,
       ]);
       const parentId = sessions?.get(sessionKey);

@@ -102,9 +102,10 @@ export interface ChannelEvent {
    *
    * Session continuity is keyed on `(workforce, provider, scope,
    * conversationId)`, so the same end user writing to two numbers of one
-   * agent has two conversations. When several bindings of one
-   * `(workforce, provider)` accept a delivery, an event without a scope is
-   * dropped rather than answered from an arbitrary binding.
+   * agent has two conversations; an event whose payload names no account
+   * uses its adapter's {@link ChannelAdapter.scope}. When several bindings
+   * of one `(workforce, provider)` accept a delivery, an event without a
+   * scope is dropped rather than answered from an arbitrary binding.
    */
   scope?: string;
   /** Sender's id in the channel's namespace (Slack user id, Telegram from.id). */
@@ -177,6 +178,17 @@ export interface ChannelDelivery {
 export interface ChannelAdapter {
   /** Provider id — used in the default webhook path (`/channels/{workforce}/{provider}`). */
   readonly provider: string;
+
+  /**
+   * The channel account this adapter answers from, in the namespace of
+   * {@link ChannelEvent.scope} (WhatsApp: its `phoneNumberId`). Session
+   * continuity falls back to it for an event whose payload names no
+   * account, so that message continues the account's conversation with the
+   * user. It never stands in for the event's own `scope` when deciding
+   * which of several bindings a delivery is for. Unset for providers
+   * without scopes.
+   */
+  readonly scope?: string;
 
   /**
    * Authenticate the webhook and handle protocol handshakes.

@@ -349,6 +349,9 @@ export function whatsapp(options: WhatsAppAdapterOptions): ChannelAdapter {
 
   return {
     provider: 'whatsapp',
+    // The number replies go out from; conversations of messages that don't
+    // name their number (no `metadata.phone_number_id`) are keyed on it.
+    scope: phoneNumberId,
 
     verify(req: WebhookRequest): Response | 'ok' {
       const method = (req.method ?? '').toUpperCase();

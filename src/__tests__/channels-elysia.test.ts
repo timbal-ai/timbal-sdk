@@ -2261,6 +2261,61 @@ describe('timbalChannels: several WhatsApp numbers on one agent', () => {
     expect(errors).toEqual([]);
   });
 
+  test('a delivery without metadata continues its number\'s conversation', async () => {
+    // One number on the shared URL, and the per-number URL of a second.
+    for (const [specs, path] of [
+      [[platformSpec('joi', '100')], SHARED],
+      [[platformSpec('joi', '100'), platformSpec('joi', '200')], `${SHARED}/100`],
+    ] as const) {
+      const { app, invocations } = mount([...specs]);
+
+      await forward(app, path, envelope(change(null, 'm1')));
+      await settle();
+      await forward(app, SHARED, envelope(change('100', 'm2')));
+      await settle();
+      await forward(app, path, envelope(change(null, 'm3')));
+      await settle();
+
+      expect(invocations.map((i) => i.ctx)).toEqual([
+        undefined,
+        { parentId: 'run-1' },
+        { parentId: 'run-2' },
+      ]);
+      clearConfigRefreshHooks();
+    }
+  });
+
+  test('a number set up by hand keeps one conversation with or without metadata', async () => {
+    let run = 0;
+    const { timbal, invocations } = makeTimbal(() => {
+      const runId = `run-${++run}`;
+      return [
+        { type: 'START', run_id: runId, path: 'agent' },
+        { type: 'OUTPUT', run_id: runId, path: 'agent', output: 'ok' },
+      ];
+    });
+    const adapter = whatsapp({
+      accessToken: 'token-600',
+      phoneNumberId: '600',
+      appSecret: META_APP_SECRET,
+      verifyToken: 'verify-me',
+    });
+    const app = new Elysia().use(
+      timbalChannels({ timbal, bindings: [{ adapter, workforce: 'joi' }] }),
+    );
+
+    await fromMeta(app, SHARED, envelope(change('600', 'm1')));
+    await settle();
+    await fromMeta(app, SHARED, envelope(change(null, 'm2')));
+    await settle();
+
+    expect(invocations.map((i) => i.ctx)).toEqual([undefined, { parentId: 'run-1' }]);
+    expect(sends.map((s) => [s.from, s.token])).toEqual([
+      ['600', 'Bearer token-600'],
+      ['600', 'Bearer token-600'],
+    ]);
+  });
+
   test('a number set up by hand next to a platform one keeps working as before', async () => {
     const { app } = mount([platformSpec('joi', '100'), manualSpec('joi', '500')]);
 
