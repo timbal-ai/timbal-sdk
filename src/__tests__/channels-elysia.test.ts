@@ -1,10 +1,12 @@
-import { describe, test, expect, afterEach } from 'bun:test';
+import { describe, test, expect, afterEach, beforeEach } from 'bun:test';
+import { createHmac } from 'node:crypto';
 import { Elysia } from 'elysia';
 import {
   timbalChannels,
   registerChannelWebhooks,
   resolveBindingPath,
   resolveChannelBindings,
+  type TimbalChannelsOptions,
 } from '../elysia/channels';
 import { clearProjectAuthConfigCache } from '../auth/config';
 import { clearRuntimeChannelsCache } from '../channels/runtime';
@@ -1885,7 +1887,7 @@ describe('timbalChannels dynamic mode', () => {
     );
     expect(unknown.status).toBe(404);
 
-    // Wrong workforce for a known provider → 404 (one binding per pair).
+    // Wrong workforce for a known provider → 404 (bindings are per agent).
     const wrongWf = await app.handle(
       new Request('http://localhost/channels/other-agent/telegram', {
         method: 'POST',
@@ -1918,5 +1920,430 @@ describe('timbalChannels dynamic mode', () => {
       }),
     );
     expect(res.status).toBe(200);
+  });
+});
+
+describe('timbalChannels: several WhatsApp numbers on one agent', () => {
+  const PROJECT_SECRET = 'tps_multi_number_secret';
+  const META_APP_SECRET = 'meta-app-secret';
+  /** Linked without env id: no origin, so mount provisioning never probes. */
+  const ENV = { TIMBAL_PROJECT_ID: '248', TIMBAL_PROJECT_SECRET: PROJECT_SECRET };
+  const USER = '34600000001';
+  const SHARED = '/channels/joi/whatsapp';
+
+  /** A number connected through Embedded Signup. */
+  const platformSpec = (workforce: string, phoneNumberId: string): ProjectChannelSpec => ({
+    provider: 'whatsapp',
+    workforce,
+    enabled: true,
+    config: { mode: 'platform', waba_id: '900', phone_number_id: phoneNumberId },
+    credentials: { access_token: `token-${phoneNumberId}` },
+  });
+
+  /** A number set up by hand: Meta calls the app directly. */
+  const manualSpec = (workforce: string, phoneNumberId: string): ProjectChannelSpec => ({
+    provider: 'whatsapp',
+    workforce,
+    credentials: {
+      access_token: `token-${phoneNumberId}`,
+      phone_number_id: phoneNumberId,
+      app_secret: META_APP_SECRET,
+      verify_token: 'verify-me',
+    },
+  });
+
+  /** One `messages` change; `phoneNumberId: null` leaves out `metadata`. */
+  function change(phoneNumberId: string | null, id: string, text = 'hola', from = USER) {
+    return {
+      field: 'messages',
+      value: {
+        messaging_product: 'whatsapp',
+        ...(phoneNumberId === null
+          ? {}
+          : { metadata: { display_phone_number: '15550000000', phone_number_id: phoneNumberId } }),
+        contacts: [{ wa_id: from, profile: { name: 'Dani' } }],
+        messages: [{ from, id, timestamp: '1700000000', type: 'text', text: { body: text } }],
+      },
+    };
+  }
+
+  function envelope(...changes: ReturnType<typeof change>[]) {
+    return { object: 'whatsapp_business_account', entry: [{ id: '900', changes }] };
+  }
+
+  /** POST a delivery as the platform forwards it (signed with the project secret). */
+  function forward(app: Elysia, path: string, body: unknown, secret = PROJECT_SECRET) {
+    const rawBody = JSON.stringify(body);
+    const ts = Math.floor(Date.now() / 1000);
+    const key = createHmac('sha256', secret).update('whatsapp-forward-v1').digest();
+    const signature = `sha256=${createHmac('sha256', key).update(`${ts}.${rawBody}`).digest('hex')}`;
+    return app.handle(
+      new Request(`http://localhost${path}`, {
+        method: 'POST',
+        headers: {
+          'x-timbal-channel-timestamp': String(ts),
+          'x-timbal-channel-signature': signature,
+        },
+        body: rawBody,
+      }),
+    );
+  }
+
+  /** POST a delivery as Meta sends it to a number set up by hand. */
+  function fromMeta(app: Elysia, path: string, body: unknown) {
+    const rawBody = JSON.stringify(body);
+    const signature = `sha256=${createHmac('sha256', META_APP_SECRET).update(rawBody).digest('hex')}`;
+    return app.handle(
+      new Request(`http://localhost${path}`, {
+        method: 'POST',
+        headers: { 'x-hub-signature-256': signature },
+        body: rawBody,
+      }),
+    );
+  }
+
+  /** Graph API sends: which number sent, with which token, to whom. */
+  interface GraphSend {
+    from: string;
+    token: string | null;
+    to: string;
+    text: string;
+  }
+  const realFetch = globalThis.fetch;
+  let sends: GraphSend[] = [];
+  let unexpectedFetches: string[] = [];
+
+  beforeEach(() => {
+    sends = [];
+    unexpectedFetches = [];
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = input instanceof Request ? input.url : String(input);
+      const match = /^https:\/\/graph\.facebook\.com\/v21\.0\/([^/]+)\/messages$/.exec(url);
+      if (!match) {
+        unexpectedFetches.push(url);
+        return new Response('unexpected', { status: 500 });
+      }
+      const body = JSON.parse(String(init?.body)) as { to: string; text: { body: string } };
+      sends.push({
+        from: match[1]!,
+        token: new Headers(init?.headers).get('authorization'),
+        to: body.to,
+        text: body.text.body,
+      });
+      return Response.json({ messages: [{ id: `wamid.out.${sends.length}` }] });
+    }) as typeof fetch;
+  });
+
+  afterEach(() => {
+    globalThis.fetch = realFetch;
+    expect(unexpectedFetches).toEqual([]);
+    clearConfigRefreshHooks();
+  });
+
+  /** Dynamic mode on the given specs; the agent answers `re: <prompt>`. */
+  function mount(
+    specs: ProjectChannelSpec[],
+    extra: Partial<TimbalChannelsOptions> = {},
+  ) {
+    let run = 0;
+    const { timbal, invocations } = makeTimbal((input) => {
+      const runId = `run-${++run}`;
+      return [
+        { type: 'START', run_id: runId, path: 'agent' },
+        { type: 'OUTPUT', run_id: runId, path: 'agent', output: `re: ${String(input.prompt)}` },
+      ];
+    });
+    const errors: unknown[] = [];
+    const app = new Elysia().use(
+      timbalChannels({
+        timbal,
+        channelSpecs: specs,
+        env: ENV,
+        onError: (err) => errors.push(err),
+        ...extra,
+      }),
+    );
+    return { app, invocations, errors };
+  }
+
+  const byNumber = (a: GraphSend, b: GraphSend) => a.from.localeCompare(b.from);
+
+  test('each number is answered from itself, with its own token', async () => {
+    const { app, invocations, errors } = mount([
+      platformSpec('joi', '100'),
+      platformSpec('joi', '200'),
+    ]);
+
+    const a = await forward(app, SHARED, envelope(change('100', 'wamid.A', 'to A')));
+    const b = await forward(app, SHARED, envelope(change('200', 'wamid.B', 'to B')));
+    expect([a.status, b.status]).toEqual([200, 200]);
+    await settle();
+
+    expect(invocations.map((i) => [i.identifier, i.input.prompt]).sort()).toEqual([
+      ['joi', 'to A'],
+      ['joi', 'to B'],
+    ]);
+    expect(sends.sort(byNumber)).toEqual([
+      { from: '100', token: 'Bearer token-100', to: USER, text: 're: to A' },
+      { from: '200', token: 'Bearer token-200', to: USER, text: 're: to B' },
+    ]);
+    expect(errors).toEqual([]);
+  });
+
+  test('one delivery carrying both numbers answers each from its own number', async () => {
+    const { app, invocations } = mount([platformSpec('joi', '100'), platformSpec('joi', '200')]);
+
+    const res = await forward(
+      app,
+      SHARED,
+      envelope(change('100', 'wamid.A', 'to A'), change('200', 'wamid.B', 'to B')),
+    );
+    expect(res.status).toBe(200);
+    await settle();
+
+    expect(invocations).toHaveLength(2);
+    expect(sends.sort(byNumber).map((s) => [s.from, s.token, s.text])).toEqual([
+      ['100', 'Bearer token-100', 're: to A'],
+      ['200', 'Bearer token-200', 're: to B'],
+    ]);
+  });
+
+  test('the per-number route serves only the number it names', async () => {
+    const { app, invocations } = mount([
+      platformSpec('joi', '100'),
+      platformSpec('joi', '200'),
+      { provider: 'telegram', workforce: 'joi', credentials: { token: '1:abc' } },
+    ]);
+
+    const ok = await forward(app, `${SHARED}/200`, envelope(change('200', 'wamid.B')));
+    expect(ok.status).toBe(200);
+
+    // A number this process doesn't know (yet): 404, so the platform
+    // answers Meta 503 and Meta retries.
+    expect((await forward(app, `${SHARED}/999`, envelope(change('999', 'wamid.C')))).status).toBe(
+      404,
+    );
+    // Another agent, and a provider whose bindings have no key.
+    expect(
+      (await forward(app, '/channels/ada/whatsapp/200', envelope(change('200', 'wamid.D')))).status,
+    ).toBe(404);
+    expect((await forward(app, '/channels/joi/telegram/1', { update_id: 1 })).status).toBe(404);
+    // A bad signature is refused by the named binding.
+    expect(
+      (await forward(app, `${SHARED}/200`, envelope(change('200', 'wamid.E')), 'other-secret'))
+        .status,
+    ).toBe(401);
+    // Hub challenges: platform numbers never answer them.
+    const hub = await app.handle(
+      new Request(
+        `http://localhost${SHARED}/200?hub.mode=subscribe&hub.verify_token=x&hub.challenge=1`,
+      ),
+    );
+    expect(hub.status).toBe(405);
+
+    // Number 100's message on 200's URL is acked but not answered by either.
+    const crossed = await forward(app, `${SHARED}/200`, envelope(change('100', 'wamid.F')));
+    expect(crossed.status).toBe(200);
+
+    // The URL names the number, so a delivery without metadata is its own.
+    await forward(app, `${SHARED}/100`, envelope(change(null, 'wamid.G', 'no metadata')));
+    await settle();
+
+    expect(invocations).toHaveLength(2);
+    expect(sends.sort(byNumber).map((s) => [s.from, s.token])).toEqual([
+      ['100', 'Bearer token-100'],
+      ['200', 'Bearer token-200'],
+    ]);
+  });
+
+  test('a message forwarded to both URLs is answered once', async () => {
+    const { app, invocations } = mount([platformSpec('joi', '100'), platformSpec('joi', '200')]);
+    const body = envelope(change('200', 'wamid.D'));
+
+    await forward(app, SHARED, body);
+    await forward(app, `${SHARED}/200`, body);
+    await settle();
+
+    expect(invocations).toHaveLength(1);
+    expect(sends.map((s) => s.from)).toEqual(['200']);
+  });
+
+  test('the same user on two numbers has two conversations', async () => {
+    const { app, invocations } = mount([platformSpec('joi', '100'), platformSpec('joi', '200')]);
+
+    for (const [number, id] of [
+      ['100', 'm1'],
+      ['200', 'm2'],
+      ['100', 'm3'],
+      ['200', 'm4'],
+    ] as const) {
+      await forward(app, SHARED, envelope(change(number, id)));
+      await settle();
+    }
+
+    expect(invocations.map((i) => i.ctx)).toEqual([
+      undefined,
+      undefined,
+      { parentId: 'run-1' }, // number 100 continues its own thread
+      { parentId: 'run-2' }, // number 200 too
+    ]);
+  });
+
+  test('the same user on two agents has two conversations', async () => {
+    // The fake adapter gives every message the same conversationId.
+    const { adapter } = makeAdapter();
+    let run = 0;
+    const { timbal, invocations } = makeTimbal(() => {
+      const runId = `run-${++run}`;
+      return [
+        { type: 'START', run_id: runId, path: 'agent' },
+        { type: 'OUTPUT', run_id: runId, path: 'agent', output: 'ok' },
+      ];
+    });
+    const app = new Elysia().use(
+      timbalChannels({
+        timbal,
+        bindings: [
+          { adapter, workforce: 'joi' },
+          { adapter, workforce: 'ada' },
+        ],
+      }),
+    );
+
+    await post(app, channelPath('joi'), { id: 'm1', text: 'hi' });
+    await settle();
+    await post(app, channelPath('ada'), { id: 'm2', text: 'hi' });
+    await settle();
+    await post(app, channelPath('joi'), { id: 'm3', text: 'again' });
+    await settle();
+
+    expect(invocations.map((i) => [i.identifier, i.ctx])).toEqual([
+      ['joi', undefined],
+      ['ada', undefined], // not joi's run
+      ['joi', { parentId: 'run-1' }],
+    ]);
+  });
+
+  test('with several numbers, a delivery that names no number is dropped and reported', async () => {
+    const { app, invocations, errors } = mount([
+      platformSpec('joi', '100'),
+      platformSpec('joi', '200'),
+    ]);
+
+    const res = await forward(app, SHARED, envelope(change(null, 'wamid.N')));
+    expect(res.status).toBe(200);
+    await settle();
+
+    expect(invocations).toEqual([]);
+    expect(sends).toEqual([]);
+    expect(errors).toHaveLength(1);
+    expect(String(errors[0])).toContain('Message dropped');
+    expect(String(errors[0])).toContain('metadata.phone_number_id');
+
+    // Dropped, not claimed: the message is answered once it names its number.
+    await forward(app, SHARED, envelope(change('200', 'wamid.N')));
+    await settle();
+    expect(sends.map((s) => s.from)).toEqual(['200']);
+  });
+
+  test('one number: a delivery without metadata is still answered, as before', async () => {
+    const { app, errors } = mount([platformSpec('joi', '100')]);
+
+    await forward(app, SHARED, envelope(change(null, 'wamid.S')));
+    // Its per-number URL works too.
+    await forward(app, `${SHARED}/100`, envelope(change('100', 'wamid.T')));
+    await settle();
+
+    expect(sends.map((s) => [s.from, s.token])).toEqual([
+      ['100', 'Bearer token-100'],
+      ['100', 'Bearer token-100'],
+    ]);
+    expect(errors).toEqual([]);
+  });
+
+  test('a number set up by hand next to a platform one keeps working as before', async () => {
+    const { app } = mount([platformSpec('joi', '100'), manualSpec('joi', '500')]);
+
+    // Meta's hub challenge is answered by the manual number, whatever the order.
+    const hub = await app.handle(
+      new Request(
+        `http://localhost${SHARED}?hub.mode=subscribe&hub.verify_token=verify-me&hub.challenge=abc`,
+      ),
+    );
+    expect(hub.status).toBe(200);
+    expect(await hub.text()).toBe('abc');
+
+    // Meta-signed → the manual number; platform-signed → the platform one.
+    expect((await fromMeta(app, SHARED, envelope(change('500', 'wamid.M')))).status).toBe(200);
+    expect((await forward(app, SHARED, envelope(change('100', 'wamid.P')))).status).toBe(200);
+    // Signed by neither → refused.
+    expect((await forward(app, SHARED, envelope(change('100', 'wamid.Q')), 'nope')).status).toBe(
+      401,
+    );
+    // A number set up by hand has no per-number URL.
+    expect((await fromMeta(app, `${SHARED}/500`, envelope(change('500', 'wamid.R')))).status).toBe(
+      404,
+    );
+    await settle();
+
+    expect(sends.sort(byNumber).map((s) => [s.from, s.token])).toEqual([
+      ['100', 'Bearer token-100'],
+      ['500', 'Bearer token-500'],
+    ]);
+  });
+
+  test('env WhatsApp stays one binding on the shared URL', async () => {
+    const { timbal, invocations } = makeTimbal(() => [{ type: 'OUTPUT', output: 'ok' }]);
+    const app = new Elysia().use(
+      timbalChannels({
+        timbal,
+        env: {
+          // Not platform-linked → env conventions. PUBLIC_ORIGIN: no tunnel probe.
+          PUBLIC_ORIGIN: 'https://app.example.com',
+          CHANNELS_WORKFORCE: 'joi',
+          WHATSAPP_ACCESS_TOKEN: 'token-700',
+          WHATSAPP_PHONE_NUMBER_ID: '700',
+          WHATSAPP_APP_SECRET: META_APP_SECRET,
+          WHATSAPP_VERIFY_TOKEN: 'verify-me',
+        },
+      }),
+    );
+
+    expect((await fromMeta(app, SHARED, envelope(change('700', 'wamid.E1')))).status).toBe(200);
+    expect((await fromMeta(app, `${SHARED}/700`, envelope(change('700', 'wamid.E2')))).status).toBe(
+      404,
+    );
+    await settle();
+
+    expect(invocations).toHaveLength(1);
+    expect(sends.map((s) => [s.from, s.token])).toEqual([['700', 'Bearer token-700']]);
+  });
+
+  test('static mode ignores `key`: the binding keeps its one route', async () => {
+    const { adapter } = makeAdapter('whatsapp');
+    const { timbal, invocations } = makeTimbal(() => []);
+    const app = new Elysia().use(
+      timbalChannels({ timbal, bindings: [{ adapter, workforce: 'joi', key: '100' }] }),
+    );
+
+    expect((await post(app, `${SHARED}/100`, { id: 'e1', text: 'x' })).status).toBe(404);
+    expect((await post(app, SHARED, { id: 'e2', text: 'x' })).status).toBe(200);
+    await settle();
+    expect(invocations).toHaveLength(1);
+  });
+
+  test('skipped numbers are reported once each', async () => {
+    const withoutToken = (n: string) => ({ ...platformSpec('joi', n), credentials: null });
+    const skipped: string[] = [];
+    const { app } = mount([withoutToken('100'), withoutToken('200'), platformSpec('joi', '300')], {
+      onSkippedSpec: (s) => skipped.push(`${String(s.spec.config?.phone_number_id)}:${s.reason}`),
+    });
+
+    await forward(app, SHARED, envelope(change('300', 'wamid.1')));
+    await forward(app, SHARED, envelope(change('300', 'wamid.2')));
+    await settle();
+
+    expect(skipped).toEqual(['100:missing-credentials', '200:missing-credentials']);
+    expect(sends.map((s) => s.from)).toEqual(['300', '300']);
   });
 });

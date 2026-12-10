@@ -11,6 +11,7 @@ export type {
 export { DedupeCache } from './dedupe';
 export { WorkforceTextCollector, type ReplyFile } from './collect';
 export {
+  channelSpecKey,
   channelSpecsFromProject,
   filterChannelSpecs,
   materializeChannelBindings,

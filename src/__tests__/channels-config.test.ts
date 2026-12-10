@@ -1,6 +1,7 @@
 import { describe, test, expect } from 'bun:test';
 import { createHmac } from 'node:crypto';
 import {
+  channelSpecKey,
   channelSpecsFromProject,
   materializeChannelBindings,
 } from '../channels/config';
@@ -176,6 +177,50 @@ describe('materializeChannelBindings', () => {
         WHATSAPP_ACCESS_TOKEN: 'tok',
       }).skipped[0]!.reason,
     ).toBe('missing-credentials');
+  });
+
+  test('only platform-routed whatsapp bindings carry a key (their phone_number_id)', () => {
+    const platform = (phoneNumberId: string) => ({
+      provider: 'whatsapp',
+      workforce: 'joi',
+      config: { mode: 'platform', waba_id: '200', phone_number_id: phoneNumberId },
+      credentials: { access_token: `tok-${phoneNumberId}` },
+    });
+    const manual = {
+      provider: 'whatsapp',
+      workforce: 'ada',
+      credentials: {
+        access_token: 'tok',
+        phone_number_id: '300',
+        app_secret: 'sec',
+        verify_token: 'ver',
+      },
+    };
+    const telegramSpec = { provider: 'telegram', workforce: 'joi', credentials: { token: '1:a' } };
+    const specs = [platform('100'), platform('101'), manual, telegramSpec];
+
+    expect(specs.map(channelSpecKey)).toEqual(['100', '101', undefined, undefined]);
+    const { bindings, skipped } = materializeChannelBindings(specs, {
+      TIMBAL_PROJECT_SECRET: 's',
+    });
+    expect(skipped).toEqual([]);
+    expect(bindings.map((b) => [b.workforce, b.adapter.provider, b.key])).toEqual([
+      ['joi', 'whatsapp', '100'],
+      ['joi', 'whatsapp', '101'],
+      ['ada', 'whatsapp', undefined],
+      ['joi', 'telegram', undefined],
+    ]);
+    // Unkeyed bindings have no `key` property at all.
+    expect('key' in bindings[2]!).toBe(false);
+
+    // Env WhatsApp stays unkeyed too.
+    const fromEnv = materializeChannelBindings([{ provider: 'whatsapp', workforce: 'joi' }], {
+      WHATSAPP_ACCESS_TOKEN: 'tok',
+      WHATSAPP_PHONE_NUMBER_ID: 'pn',
+      WHATSAPP_APP_SECRET: 'sec',
+      WHATSAPP_VERIFY_TOKEN: 'ver',
+    });
+    expect(fromEnv.bindings[0]!.key).toBeUndefined();
   });
 
   test('teams materializes from platform credentials or env', () => {

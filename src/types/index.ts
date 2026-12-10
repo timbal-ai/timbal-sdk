@@ -555,7 +555,11 @@ export interface Project {
  * One platform-configured channel binding.
  * Webhook URL is derived as `/channels/{workforce}/{provider}` — the platform
  * canonicalizes `workforce` to the component's manifest uid on read.
- * Product rule: at most one enabled binding per `(workforce, provider)`.
+ * Product rule: at most one enabled binding per `(workforce, provider)`,
+ * except WhatsApp numbers connected through Embedded Signup
+ * (`config.mode: 'platform'`): an agent can hold several, told apart by
+ * `config.phone_number_id`, each also served on
+ * `/channels/{workforce}/whatsapp/{phone_number_id}`.
  *
  * Two payloads carry this shape:
  * - `project.channels` (topology): never contains `credentials`; may carry

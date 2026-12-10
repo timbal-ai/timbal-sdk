@@ -15,6 +15,7 @@ import { WorkforceTextCollector } from '../channels/collect';
 import { channelBindingsFromEnv } from '../channels/env';
 import { resolvePublicOrigin } from '../channels/origin';
 import {
+  channelSpecKey,
   channelSpecsFromProject,
   materializeChannelBindings,
   type SkippedChannelSpec,
@@ -90,7 +91,8 @@ export interface TimbalChannelsOptions {
   /**
    * Observer for platform specs that couldn't be materialized (no credentials
    * platform-side or in env, provider unknown to this SDK version). Fires on
-   * resolution, deduped per `provider:reason` so it doesn't spam per request.
+   * resolution, once per binding (provider, workforce and, for platform
+   * WhatsApp, number) and reason, so it doesn't spam per request.
    */
   onSkippedSpec?(skipped: SkippedChannelSpec): void;
   /** Path prefix for every webhook route. @default '/channels' */
@@ -123,10 +125,11 @@ export interface TimbalChannelsOptions {
   onError?(error: unknown, event: ChannelEvent): void;
   /**
    * Thread multi-turn conversations: remember the last run id per
-   * `provider:conversationId` and pass it as `context.parent_id` on the next
-   * message, so the agent keeps its memory across messages (same mechanism
-   * the platform chat UI uses). In-memory — restarting the server starts
-   * conversations fresh. @default true
+   * conversation — workforce, provider, {@link ChannelEvent.scope} (the
+   * WhatsApp business number) and `conversationId` — and pass it as
+   * `context.parent_id` on the next message, so the agent keeps its memory
+   * across messages (same mechanism the platform chat UI uses). In-memory —
+   * restarting the server starts conversations fresh. @default true
    */
   sessionContinuity?: boolean;
 }
@@ -155,9 +158,11 @@ class SessionStore {
  * Webhook path for a binding:
  * `{prefix}{binding.path ?? '/' + workforce + '/' + provider}`.
  *
- * Product rule today: one binding per `(workforce, provider)`. The workforce
- * segment (prefer uid) keeps multi-agent Telegram/Slack URLs distinct. A
- * future binding-id segment can extend this without breaking the prefix.
+ * The workforce segment (prefer uid) keeps multi-agent Telegram/Slack URLs
+ * distinct. Bindings are one per `(workforce, provider)`, except WhatsApp
+ * numbers connected through Embedded Signup: an agent can hold several, and
+ * dynamic mode also serves each on `{prefix}/{workforce}/whatsapp/{key}`
+ * ({@link ChannelBinding.key}). This returns the shared path.
  */
 export function resolveBindingPath(binding: ChannelBinding, prefix = '/channels'): string {
   return `${prefix}${binding.path ?? `/${binding.workforce}/${binding.adapter.provider}`}`;
@@ -290,11 +295,14 @@ export function timbalChannels(options: TimbalChannelsOptions = {}): any {
   const sessions = options.sessionContinuity !== false ? new SessionStore() : null;
   const errorMessage = options.errorMessage ?? 'Something went wrong processing your message.';
 
-  // Dedupe skipped-spec reports per provider:reason — dynamic mode resolves
-  // on every webhook, and a misconfigured channel shouldn't spam the observer.
+  // Dedupe skipped-spec reports per binding and reason — dynamic mode
+  // resolves on every webhook, and a misconfigured channel shouldn't spam the
+  // observer. Each binding is reported once (two numbers of one agent are
+  // two bindings).
   const reportedSkips = new Set<string>();
   const onSkippedSpec = (skipped: SkippedChannelSpec): void => {
-    const key = `${skipped.spec.provider}:${skipped.reason}`;
+    const { spec, reason } = skipped;
+    const key = JSON.stringify([spec.provider, spec.workforce, channelSpecKey(spec) ?? '', reason]);
     if (reportedSkips.has(key)) return;
     reportedSkips.add(key);
     try {
@@ -462,7 +470,16 @@ export function timbalChannels(options: TimbalChannelsOptions = {}): any {
       const wf = timbal.workforce.get(binding.workforce);
       const input = binding.buildInput?.(event) ?? (await buildDefaultInput(event));
 
-      const sessionKey = `${event.provider}:${event.conversationId}`;
+      // One conversation per agent, channel, business number (WhatsApp
+      // `scope`) and end user: the same person writing to two numbers, or
+      // to two agents, gets separate threads. A JSON tuple, so no field's
+      // own `:` can make two keys collide.
+      const sessionKey = JSON.stringify([
+        binding.workforce,
+        event.provider,
+        event.scope ?? '',
+        event.conversationId,
+      ]);
       const parentId = sessions?.get(sessionKey);
 
       // Collector understands the Timbal runtime vocabulary (DELTA/OUTPUT)
@@ -546,7 +563,23 @@ export function timbalChannels(options: TimbalChannelsOptions = {}): any {
     }
   }
 
-  async function handleWebhook(binding: ChannelBinding, request: Request): Promise<Response> {
+  /**
+   * Run one webhook delivery against the bindings its URL serves: exactly
+   * one in static mode and for every channel but one, several when an agent
+   * holds several platform-routed WhatsApp numbers (they share the base
+   * URL, and the project secret the platform signs forwards with).
+   *
+   * Every candidate verifies the delivery; only those that accept it parse
+   * it, and each event is processed with the binding whose adapter produced
+   * it — its own number and token. Each WhatsApp adapter keeps only its own
+   * number's messages (`expectedPhoneNumberId`), and the `whatsapp:<wamid>`
+   * dedupe stops doubles. With one candidate this is the plain
+   * verify → parse → process.
+   */
+  async function handleWebhook(
+    candidates: ChannelBinding[],
+    request: Request,
+  ): Promise<Response> {
     // Read the body once, as text — signature verification (Slack HMAC /
     // WhatsApp X-Hub-Signature-256) needs the exact raw bytes, and a Request
     // body is single-read. GET hub challenges (WhatsApp) have an empty body.
@@ -557,8 +590,20 @@ export function timbalChannels(options: TimbalChannelsOptions = {}): any {
       method: request.method,
     };
 
-    const verdict = await binding.adapter.verify(req);
-    if (verdict !== 'ok') return verdict;
+    const accepted: ChannelBinding[] = [];
+    let answer: Response | undefined;
+    for (const binding of candidates) {
+      const verdict = await binding.adapter.verify(req);
+      if (verdict === 'ok') {
+        accepted.push(binding);
+      } else if (!answer || (answer.status >= 400 && verdict.status < 400)) {
+        // A handshake answer (hub challenge echo) wins over another
+        // candidate's refusal; otherwise the first refusal is returned.
+        answer = verdict;
+      }
+    }
+    const first = accepted[0];
+    if (!first) return answer ?? new Response('Unknown channel', { status: 404 });
 
     // Hub / URL verification handshakes short-circuit above. GETs never carry
     // inbound messages — don't parse an empty body.
@@ -566,15 +611,39 @@ export function timbalChannels(options: TimbalChannelsOptions = {}): any {
       return new Response(null, { status: 200 });
     }
 
-    const events = await binding.adapter.parse(req);
-    for (const event of events) {
-      if (event.dedupeKey && dedupe.seen(event.dedupeKey)) continue;
-      // Detached on purpose: the webhook must ack now (Slack retries after
-      // 3s), the agent replies out-of-band via the channel's send API.
-      void process(binding, event);
+    // Several bindings accepted: an event must say which one it is for
+    // (`scope`, the WhatsApp `metadata.phone_number_id`). One that doesn't
+    // is dropped, never answered from an arbitrary number.
+    const shared = accepted.length > 1;
+    for (const binding of accepted) {
+      const events = await binding.adapter.parse(req);
+      for (const event of events) {
+        if (shared && !event.scope) {
+          // Every candidate parses the same unscoped event: report it once.
+          if (binding === first) {
+            try {
+              options.onError?.(
+                new Error(
+                  `Message dropped: ${accepted.length} ${event.provider} bindings of ` +
+                    `workforce "${binding.workforce}" accept this delivery and it does not ` +
+                    `say which one it is for (WhatsApp: no metadata.phone_number_id)`,
+                ),
+                event,
+              );
+            } catch {
+              /* observer must not take down the pipeline */
+            }
+          }
+          continue;
+        }
+        if (event.dedupeKey && dedupe.seen(event.dedupeKey)) continue;
+        // Detached on purpose: the webhook must ack now (Slack retries after
+        // 3s), the agent replies out-of-band via the channel's send API.
+        void process(binding, event);
+      }
     }
 
-    return binding.adapter.ack?.(req) ?? new Response(null, { status: 200 });
+    return first.adapter.ack?.(req) ?? new Response(null, { status: 200 });
   }
 
   const app = new Elysia({ name: 'timbal-channels' });
@@ -584,9 +653,9 @@ export function timbalChannels(options: TimbalChannelsOptions = {}): any {
     for (const binding of options.bindings) {
       const path = resolveBindingPath(binding, prefix);
       const route = { detail: { hide: true } };
-      app.post(path, ({ request }: { request: Request }) => handleWebhook(binding, request), route);
+      app.post(path, ({ request }: { request: Request }) => handleWebhook([binding], request), route);
       // WhatsApp (and similar) hub challenges arrive as GET on the same URL.
-      app.get(path, ({ request }: { request: Request }) => handleWebhook(binding, request), route);
+      app.get(path, ({ request }: { request: Request }) => handleWebhook([binding], request), route);
     }
     return app;
   }
@@ -595,9 +664,12 @@ export function timbalChannels(options: TimbalChannelsOptions = {}): any {
   // (`/channels/{uid}/telegram`). Binding set is resolved per request from
   // platform config (runtime endpoint with platform-held credentials,
   // TTL-cached), so channels added in the platform UI go live without env
-  // changes or redeploys. Product rule: one binding per
-  // (workforce, provider); a future `:bindingId` segment can relax that.
-  // Custom `path`s require static mode.
+  // changes or redeploys. Bindings are one per (workforce, provider), except
+  // platform-routed WhatsApp numbers: an agent can hold several, served
+  // together on the shared route and each on
+  // `/channels/{uid}/whatsapp/{phone_number_id}` (the URL the platform
+  // forwards to once an agent has two or more). Custom `path`s require
+  // static mode.
 
   const provisionOpts: RegisterChannelWebhooksOptions = {
     timbal,
@@ -622,10 +694,11 @@ export function timbalChannels(options: TimbalChannelsOptions = {}): any {
       /* best-effort — TTL + next refresh retry cover it */
     });
   });
-  async function resolveDynamicBinding(
+  /** Every binding of `(workforce, provider)`, or a 404 / 503 response. */
+  async function resolveDynamicCandidates(
     workforce: string,
     provider: string,
-  ): Promise<ChannelBinding | Response> {
+  ): Promise<ChannelBinding[] | Response> {
     let bindings: ChannelBinding[];
     try {
       bindings = await resolveChannelBindings(timbal, {
@@ -640,10 +713,22 @@ export function timbalChannels(options: TimbalChannelsOptions = {}): any {
       // must not 500 Slack/Telegram/WhatsApp (they'd retry forever).
       return new Response('Channel configuration error', { status: 503 });
     }
-    const binding = bindings.find(
+    const candidates = bindings.filter(
       (b) => b.workforce === workforce && b.adapter.provider === provider,
     );
-    return binding ?? new Response('Unknown channel', { status: 404 });
+    return candidates.length > 0 ? candidates : new Response('Unknown channel', { status: 404 });
+  }
+
+  /** The one binding of `(workforce, provider)` whose `key` is `key`, or a 404 / 503. */
+  async function resolveDynamicKeyed(
+    workforce: string,
+    provider: string,
+    key: string,
+  ): Promise<ChannelBinding[] | Response> {
+    const candidates = await resolveDynamicCandidates(workforce, provider);
+    if (candidates instanceof Response) return candidates;
+    const binding = candidates.find((b) => b.key !== undefined && b.key === key);
+    return binding ? [binding] : new Response('Unknown channel', { status: 404 });
   }
 
   // Path must be an inline template so Elysia can infer `:workforce` /
@@ -652,9 +737,9 @@ export function timbalChannels(options: TimbalChannelsOptions = {}): any {
   app.post(
     `${prefix}/:workforce/:provider`,
     async ({ request, params }) => {
-      const binding = await resolveDynamicBinding(params.workforce, params.provider);
-      if (binding instanceof Response) return binding;
-      return handleWebhook(binding, request);
+      const candidates = await resolveDynamicCandidates(params.workforce, params.provider);
+      if (candidates instanceof Response) return candidates;
+      return handleWebhook(candidates, request);
     },
     { detail: { hide: true } },
   );
@@ -663,7 +748,39 @@ export function timbalChannels(options: TimbalChannelsOptions = {}): any {
   app.get(
     `${prefix}/:workforce/:provider`,
     async ({ request, params }) => {
-      const binding = await resolveDynamicBinding(params.workforce, params.provider);
+      const candidates = await resolveDynamicCandidates(params.workforce, params.provider);
+      if (candidates instanceof Response) return candidates;
+      return handleWebhook(candidates, request);
+    },
+    { detail: { hide: true } },
+  );
+
+  // One binding by its key: `/channels/{uid}/whatsapp/{phone_number_id}`,
+  // where the platform forwards once an agent has several numbers. A key
+  // this process doesn't know (yet) is a 404: the platform answers Meta with
+  // a 503, and Meta retries.
+  app.post(
+    `${prefix}/:workforce/:provider/:binding`,
+    async ({ request, params }) => {
+      const binding = await resolveDynamicKeyed(
+        params.workforce,
+        params.provider,
+        params.binding,
+      );
+      if (binding instanceof Response) return binding;
+      return handleWebhook(binding, request);
+    },
+    { detail: { hide: true } },
+  );
+
+  app.get(
+    `${prefix}/:workforce/:provider/:binding`,
+    async ({ request, params }) => {
+      const binding = await resolveDynamicKeyed(
+        params.workforce,
+        params.provider,
+        params.binding,
+      );
       if (binding instanceof Response) return binding;
       return handleWebhook(binding, request);
     },

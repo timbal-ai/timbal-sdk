@@ -42,6 +42,23 @@ export function channelSpecsFromProject(project: Project): ProjectChannelSpec[] 
   return filterChannelSpecs(project.channels);
 }
 
+/**
+ * The key that tells this spec's binding apart from other bindings of the
+ * same `(workforce, provider)` ({@link ChannelBinding.key}), or `undefined`.
+ *
+ * Only WhatsApp numbers connected through Embedded Signup
+ * (`config.mode === 'platform'`) can be several per agent: their key is the
+ * number's `phone_number_id`. Every other binding stays one per
+ * `(workforce, provider)` and has no key.
+ */
+export function channelSpecKey(spec: ProjectChannelSpec): string | undefined {
+  if (spec.provider !== 'whatsapp') return undefined;
+  const config = spec.config ?? {};
+  if (config.mode !== 'platform') return undefined;
+  const phoneNumberId = config.phone_number_id;
+  return typeof phoneNumberId === 'string' && phoneNumberId ? phoneNumberId : undefined;
+}
+
 /** A spec that couldn't be materialized into a live binding, and why. */
 export interface SkippedChannelSpec {
   spec: ProjectChannelSpec;
@@ -167,7 +184,8 @@ export function materializeChannelBindings(
     } else if (adapter === null) {
       skipped.push({ spec, reason: 'missing-credentials' });
     } else {
-      bindings.push({ adapter, workforce: spec.workforce });
+      const key = channelSpecKey(spec);
+      bindings.push({ adapter, workforce: spec.workforce, ...(key ? { key } : {}) });
     }
   }
   return { bindings, skipped };

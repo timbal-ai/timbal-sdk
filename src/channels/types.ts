@@ -90,9 +90,23 @@ export interface ChannelEvent {
   provider: string;
   /**
    * Stable conversation identity — Slack `channel:thread_ts`, Telegram
-   * `chat.id`, Teams `conversation.id`. Use it to key session continuity.
+   * `chat.id`, Teams `conversation.id`, WhatsApp the end user's number
+   * (`from`). Use it to key session continuity, together with
+   * {@link scope}.
    */
   conversationId: string;
+  /**
+   * The channel account the message arrived at, for providers where one
+   * workforce can hold several of them. WhatsApp: the business number's
+   * `metadata.phone_number_id`. Unset for other providers.
+   *
+   * Session continuity is keyed on `(workforce, provider, scope,
+   * conversationId)`, so the same end user writing to two numbers of one
+   * agent has two conversations. When several bindings of one
+   * `(workforce, provider)` accept a delivery, an event without a scope is
+   * dropped rather than answered from an arbitrary binding.
+   */
+  scope?: string;
   /** Sender's id in the channel's namespace (Slack user id, Telegram from.id). */
   externalUserId?: string;
   /** Sender's display name, when the payload carries one. */
@@ -209,10 +223,19 @@ export interface ChannelBinding {
   /**
    * Webhook path under the plugin prefix. Defaults to
    * `/{workforce}/{adapter.provider}` (e.g. `/joi/telegram`). Override only
-   * for non-standard mounts; the product rule is one binding per
-   * `(workforce, provider)`.
+   * for non-standard mounts. Static mode only.
    */
   path?: string;
+  /**
+   * Tells apart several bindings of one `(workforce, provider)` in dynamic
+   * mode, and names the binding in its own webhook URL
+   * `/{workforce}/{provider}/{key}`. Set by the platform bindings for
+   * WhatsApp numbers connected through Embedded Signup (the number's
+   * `phone_number_id`), the one case where an agent can hold several
+   * bindings of one provider. Other bindings leave it unset; static mode
+   * ignores it.
+   */
+  key?: string;
   /**
    * Map the normalized event to the workforce input. Defaults to
    * `{ prompt: event.text }`; when the event carries attachments, the
