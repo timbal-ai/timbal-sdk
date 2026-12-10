@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import type { Timbal } from '../lib/timbal';
 import { clearProjectAuthConfigCache, getCachedProject } from '../auth/config';
 import { clearRuntimeChannelsCache, getCachedRuntimeChannels } from '../channels/runtime';
@@ -27,6 +28,11 @@ const hooks = new Map<string, ConfigRefreshHook>();
  * re-runs programmatic webhook registration so a Telegram binding added in
  * the UI gets its `setWebhook`). Same-name registration replaces. Returns an
  * unregister function.
+ *
+ * A hook may call {@link refreshPlatformConfig} itself: that queues one more
+ * pass, and from inside the hook the call settles once the pass is queued,
+ * not once it has run (it can only start after the hook returns, so a hook
+ * awaiting it would otherwise wait forever).
  */
 export function registerConfigRefreshHook(name: string, hook: ConfigRefreshHook): () => void {
   hooks.set(name, hook);
@@ -56,12 +62,18 @@ function evictPlatformConfig(): void {
   clearRuntimeChannelsCache();
 }
 
+/** The pass whose hook is running, as seen from inside that hook (and what it awaits). */
+const hookPass = new AsyncLocalStorage<Promise<void>>();
+
 /**
  * One refresh pass: warm the caches, then run the hooks. Eviction is not
  * part of it: each call evicts once, when it arrives (see
  * {@link refreshPlatformConfig}).
  */
-async function refreshPass(options: RefreshPlatformConfigOptions): Promise<void> {
+async function refreshPass(
+  options: RefreshPlatformConfigOptions,
+  pass: Promise<void>
+): Promise<void> {
   const { timbal } = options;
   if (timbal && options.warm !== false) {
     await Promise.allSettled([getCachedProject(timbal), getCachedRuntimeChannels(timbal)]);
@@ -69,7 +81,8 @@ async function refreshPass(options: RefreshPlatformConfigOptions): Promise<void>
 
   for (const hook of hooks.values()) {
     try {
-      await hook();
+      // Tagged with its pass, so a refresh the hook asks for is recognized.
+      await hookPass.run(pass, hook);
     } catch {
       /* refresh must never take the app down */
     }
@@ -102,8 +115,8 @@ function startPass(options: RefreshPlatformConfigOptions): Promise<void> {
   // the first hook would otherwise run before it, and a hook that calls
   // `refreshPlatformConfig` before its first `await` would start a pass
   // alongside this one instead of queuing behind it.
-  const pass = Promise.resolve()
-    .then(() => refreshPass(options))
+  const pass: Promise<void> = Promise.resolve()
+    .then(() => refreshPass(options, pass))
     .finally(() => {
       // In the same step as the check, so a call that arrives later finds
       // the next pass running (and queues behind it) or none.
@@ -131,9 +144,11 @@ function startPass(options: RefreshPlatformConfigOptions): Promise<void> {
  * fetch, or its hooks: Telegram `setWebhook` for a channel just added), so
  * one more pass runs when it ends. Every call that arrives during one pass
  * shares that next pass, run with the latest call's options, and its
- * promise settles when that pass is done, whatever comes after. Hook and
- * warm failures are swallowed — refresh is an optimization on top of the
- * TTL, it must never take the app down.
+ * promise settles when that pass is done, whatever comes after. A call made
+ * from a hook of the running pass settles once that next pass is queued:
+ * the pass can only start after the hook returns. Hook and warm failures
+ * are swallowed — refresh is an optimization on top of the TTL, it must
+ * never take the app down.
  */
 export async function refreshPlatformConfig(
   options: RefreshPlatformConfigOptions = {}
@@ -150,5 +165,8 @@ export async function refreshPlatformConfig(
     });
     queued = { options, done, follow };
   }
+  // From a hook of the running pass: waiting for the queued pass would wait
+  // for this very hook to return.
+  if (hookPass.getStore() === running) return;
   return queued.done;
 }

@@ -454,3 +454,40 @@ describe('channels webhook re-provisioning on refresh', () => {
     }
   });
 });
+
+// Last in the file: on code that deadlocks here, the stuck pass would hold
+// every later refresh.
+describe('hooks that ask for a refresh', () => {
+  /** `promise`'s outcome, or 'still pending' once other work has had time to run. */
+  const within = (promise: Promise<unknown>) =>
+    Promise.race([promise.then(() => 'settled'), settle().then(() => 'still pending')]);
+
+  test('a hook that awaits a nested refresh is not blocked, and the queued pass runs', async () => {
+    const { timbal } = makeTimbal(() => []);
+    // Without warm the hooks are reached with no await before them; with warm, after one.
+    for (const options of [{}, { timbal }]) {
+      const events: string[] = [];
+      let runs = 0;
+      registerConfigRefreshHook('nested', async () => {
+        const n = ++runs;
+        events.push(`start ${n}`);
+        if (n === 1) {
+          // Settles once the next pass is queued: it can only start after this hook returns.
+          await refreshPlatformConfig();
+          events.push('nested call returned');
+        }
+        events.push(`end ${n}`);
+      });
+
+      expect(await within(refreshPlatformConfig(options))).toBe('settled');
+      await settle();
+      // The queued pass ran to the end.
+      expect(events).toEqual(['start 1', 'nested call returned', 'end 1', 'start 2', 'end 2']);
+
+      // Later pushes still run their hooks.
+      expect(await within(refreshPlatformConfig(options))).toBe('settled');
+      expect(events.slice(-2)).toEqual(['start 3', 'end 3']);
+      clearConfigRefreshHooks();
+    }
+  });
+});
