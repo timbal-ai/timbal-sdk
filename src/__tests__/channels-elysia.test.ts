@@ -2145,8 +2145,8 @@ describe('timbalChannels: several WhatsApp numbers on one agent', () => {
     const crossed = await forward(app, `${SHARED}/200`, envelope(change('100', 'wamid.F')));
     expect(crossed.status).toBe(200);
 
-    // The URL names the number, so a delivery without metadata is its own.
-    await forward(app, `${SHARED}/100`, envelope(change(null, 'wamid.G', 'no metadata')));
+    // Number 100's own URL answers it.
+    await forward(app, `${SHARED}/100`, envelope(change('100', 'wamid.G')));
     await settle();
 
     expect(invocations).toHaveLength(2);
@@ -2261,13 +2261,10 @@ describe('timbalChannels: several WhatsApp numbers on one agent', () => {
     expect(errors).toEqual([]);
   });
 
-  test('a delivery without metadata continues its number\'s conversation', async () => {
-    // One number on the shared URL, and the per-number URL of a second.
-    for (const [specs, path] of [
-      [[platformSpec('joi', '100')], SHARED],
-      [[platformSpec('joi', '100'), platformSpec('joi', '200')], `${SHARED}/100`],
-    ] as const) {
-      const { app, invocations } = mount([...specs]);
+  test('one number: a delivery without metadata continues its conversation', async () => {
+    // On the shared URL and on the number's own.
+    for (const path of [SHARED, `${SHARED}/100`]) {
+      const { app, invocations } = mount([platformSpec('joi', '100')]);
 
       await forward(app, path, envelope(change(null, 'm1')));
       await settle();
@@ -2283,6 +2280,51 @@ describe('timbalChannels: several WhatsApp numbers on one agent', () => {
       ]);
       clearConfigRefreshHooks();
     }
+  });
+
+  test('with several numbers, the per-number URL drops a delivery that names no number', async () => {
+    const { app, invocations, errors } = mount([
+      platformSpec('joi', '100'),
+      platformSpec('joi', '200'),
+    ]);
+
+    // The forward signature doesn't cover the URL: number 100's URL must not
+    // answer (nor claim) a message that may be number 200's.
+    const res = await forward(app, `${SHARED}/100`, envelope(change(null, 'wamid.U')));
+    expect(res.status).toBe(200);
+    await settle();
+
+    expect(invocations).toEqual([]);
+    expect(sends).toEqual([]);
+    expect(errors).toHaveLength(1);
+    expect(String(errors[0])).toContain('Message dropped');
+
+    // Not claimed: the delivery that names its number is answered.
+    await forward(app, `${SHARED}/200`, envelope(change('200', 'wamid.U')));
+    await settle();
+    expect(sends.map((s) => [s.from, s.token])).toEqual([['200', 'Bearer token-200']]);
+  });
+
+  test('a number whose token is missing still counts: a delivery naming no number is dropped', async () => {
+    const withoutToken = { ...platformSpec('joi', '200'), credentials: null };
+    const { app, invocations, errors } = mount([platformSpec('joi', '100'), withoutToken]);
+
+    // On the shared URL and on the live number's own.
+    expect((await forward(app, SHARED, envelope(change(null, 'wamid.X1')))).status).toBe(200);
+    expect(
+      (await forward(app, `${SHARED}/100`, envelope(change(null, 'wamid.X2')))).status,
+    ).toBe(200);
+    await settle();
+
+    expect(invocations).toEqual([]);
+    expect(sends).toEqual([]);
+    expect(errors).toHaveLength(2);
+    for (const err of errors) expect(String(err)).toContain('Message dropped');
+
+    // Messages naming the live number are still answered.
+    await forward(app, SHARED, envelope(change('100', 'wamid.X3')));
+    await settle();
+    expect(sends.map((s) => s.from)).toEqual(['100']);
   });
 
   test('a number set up by hand keeps one conversation with or without metadata', async () => {

@@ -103,9 +103,10 @@ export interface ChannelEvent {
    * Session continuity is keyed on `(workforce, provider, scope,
    * conversationId)`, so the same end user writing to two numbers of one
    * agent has two conversations; an event whose payload names no account
-   * uses its adapter's {@link ChannelAdapter.scope}. When several bindings
-   * of one `(workforce, provider)` accept a delivery, an event without a
-   * scope is dropped rather than answered from an arbitrary binding.
+   * uses its adapter's {@link ChannelAdapter.scope}. When a delivery could be
+   * for several bindings (an agent with several platform-routed WhatsApp
+   * numbers, on either of its URLs), an event without a scope is dropped
+   * rather than answered from an arbitrary one.
    */
   scope?: string;
   /** Sender's id in the channel's namespace (Slack user id, Telegram from.id). */
