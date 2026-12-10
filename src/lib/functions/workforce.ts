@@ -2,6 +2,9 @@ import type { ApiClient } from '../api';
 import type { PlatformContext, WorkforceItem } from '../../types';
 import { coerceWorkforceItem, type RawWorkforceItem } from '../coerce';
 
+// Optional Node built-ins (`node:fs`, `node:path`), loaded at run time like
+// `nodeRequire` in `../api/client.ts`: null where there is no `require`.
+// eslint-disable-next-line @typescript-eslint/no-require-imports -- deliberate, see above
 function nodeRequire(id: string): any { try { return require(id); } catch { return null; } }
 
 // ── Context resolution ──

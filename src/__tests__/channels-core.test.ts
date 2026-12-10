@@ -157,7 +157,7 @@ describe('StreamingReply', () => {
 
   test('finalize cancels a pending trailing-edge edit (no stale overwrite)', async () => {
     const { delivery, calls } = makeDelivery();
-    let t = 0;
+    const t = 0;
     const timer = makeTimer();
     const reply = new StreamingReply(delivery, {
       editIntervalMs: 1000,

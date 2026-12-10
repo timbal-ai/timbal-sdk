@@ -4,7 +4,6 @@ import type {
   TempFile,
   Session,
   QueryResult,
-  QueryRow,
   QueryOptions,
   PlatformContext,
   WorkforceItem,

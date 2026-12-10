@@ -1,5 +1,4 @@
 import type { Timbal } from '../lib/timbal';
-import type { TimbalAuthOptions } from './types';
 import type { Session, Project } from '../types';
 
 // `/__timbal/` is SDK infrastructure (e.g. the platform-config refresh

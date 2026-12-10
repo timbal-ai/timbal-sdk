@@ -1,6 +1,5 @@
 /** Compile-only assertions for KB.schema() overload resolution. */
 import type { KB } from '../lib/kb/kb';
-import type { TableSchema } from '../types';
 
 declare const kb: KB;
 
