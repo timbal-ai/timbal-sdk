@@ -34,6 +34,11 @@ const hooks = new Map<string, ConfigRefreshHook>();
  * not once it has run (it can only start after the hook returns, so a hook
  * awaiting it would otherwise wait forever). Work the hook leaves running
  * after it returns waits for that pass like any other caller.
+ *
+ * A hook that returns nothing has finished when it returns. A hook that
+ * returns a promise runs until the SDK sees the promise settle: a callback
+ * it schedules to run before that (`queueMicrotask`, or a reaction to a
+ * promise that has already settled) counts as part of the hook.
  */
 export function registerConfigRefreshHook(name: string, hook: ConfigRefreshHook): () => void {
   hooks.set(name, hook);
@@ -63,7 +68,7 @@ function evictPlatformConfig(): void {
   clearRuntimeChannelsCache();
 }
 
-/** One hook invocation: `active` until the hook has returned and settled. */
+/** One hook invocation: `active` until it has returned, and its promise, if any, settled. */
 interface HookCall {
   active: boolean;
 }
@@ -84,16 +89,28 @@ async function refreshPass(options: RefreshPlatformConfigOptions): Promise<void>
 
   for (const hook of hooks.values()) {
     // Tagged, so a refresh asked for while the hook runs is recognized. Work
-    // it leaves running keeps the tag, inactive once the hook has settled.
+    // it leaves running keeps the tag, inactive once the hook has finished.
     const call: HookCall = { active: true };
     try {
-      await hookCall.run(call, hook);
+      const result = hookCall.run(call, hook);
+      // Awaited only when it is a promise: after a hook that returned
+      // nothing, an await would let callbacks it queued run while it still
+      // counts as running.
+      if (isPromiseLike(result)) await result;
     } catch {
       /* refresh must never take the app down */
     } finally {
       call.active = false;
     }
   }
+}
+
+function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
+  return (
+    (typeof value === 'object' || typeof value === 'function') &&
+    value !== null &&
+    typeof (value as { then?: unknown }).then === 'function'
+  );
 }
 
 /** A pass waiting for the running one to end, shared by every call that arrived meanwhile. */

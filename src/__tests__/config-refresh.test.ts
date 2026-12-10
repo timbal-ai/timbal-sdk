@@ -563,4 +563,47 @@ describe('hooks that ask for a refresh', () => {
     ]);
     await task;
   });
+
+  test('a callback a synchronous hook queues waits for the pass it asks for', async () => {
+    const events: string[] = [];
+    let releaseB!: () => void;
+    const bGate = new Promise<void>(resolve => (releaseB = resolve));
+    releases.push(releaseB);
+    let callback: Promise<void> | undefined;
+    let runsA = 0;
+    let runsB = 0;
+    // Returns nothing: it has finished when it returns.
+    registerConfigRefreshHook('a', () => {
+      runsA += 1;
+      events.push(`a ${runsA}`);
+      if (runsA === 1) {
+        queueMicrotask(() => {
+          callback = (async () => {
+            events.push('callback asks for a refresh');
+            await refreshPlatformConfig();
+            events.push('callback resumed');
+          })();
+        });
+      }
+    });
+    registerConfigRefreshHook('b', async () => {
+      runsB += 1;
+      events.push(`b ${runsB} start`);
+      if (runsB === 1) await bGate;
+      events.push(`b ${runsB} end`);
+    });
+
+    void refreshPlatformConfig();
+    await settle();
+    // Hook B is held; the callback has asked for a refresh, and waits.
+    expect(events).toContain('b 1 start');
+    expect(events).toContain('callback asks for a refresh');
+    expect(events).not.toContain('callback resumed');
+
+    releaseB();
+    await settle();
+    // It resumes only once the pass it queued has run to the end.
+    expect(events.slice(-5)).toEqual(['b 1 end', 'a 2', 'b 2 start', 'b 2 end', 'callback resumed']);
+    await callback;
+  });
 });
