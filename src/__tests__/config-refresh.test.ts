@@ -9,7 +9,7 @@ import {
 import { timbalConfigRefresh } from '../elysia/config-refresh';
 import { timbalAuth } from '../elysia';
 import { resolveChannelBindings, timbalChannels } from '../elysia/channels';
-import { clearProjectAuthConfigCache } from '../auth/config';
+import { clearProjectAuthConfigCache, getCachedProject } from '../auth/config';
 import { TimbalApiError } from '../lib/api';
 import type { Timbal } from '../lib/timbal';
 import type { ProjectChannelSpec } from '../types';
@@ -24,7 +24,11 @@ const settle = () => new Promise(r => setTimeout(r, 10));
  * throw anything else for a platform blip.
  */
 let counter = 0;
-function makeTimbal(runtime: () => ProjectChannelSpec[]) {
+function makeTimbal(
+  runtime: () => ProjectChannelSpec[],
+  /** Holds every fetch's answer until it resolves (the config is read when the fetch starts). */
+  hold?: () => Promise<void> | undefined
+) {
   const projectId = `refresh-proj-${++counter}`;
   let runtimeFetches = 0;
   let projectFetches = 0;
@@ -33,11 +37,14 @@ function makeTimbal(runtime: () => ProjectChannelSpec[]) {
       getConfig: () => ({ orgId: 'test-org', projectId, token: 'svc-secret' }),
       async get() {
         runtimeFetches += 1;
-        return { data: { channels: runtime() }, success: true, statusCode: 200 };
+        const channels = runtime();
+        await hold?.();
+        return { data: { channels }, success: true, statusCode: 200 };
       },
     },
     async getProject() {
       projectFetches += 1;
+      await hold?.();
       return { id: projectId, name: 'p' };
     },
   } as unknown as Timbal;
@@ -188,6 +195,43 @@ describe('timbalConfigRefresh endpoint', () => {
     expect(hookRuns).toBe(1);
     expect(runtimeFetchCount()).toBe(1);
     expect(projectFetchCount()).toBe(1);
+  });
+
+  test('a refresh that joins one in flight still evicts: the next lookup re-fetches', async () => {
+    let specs: ProjectChannelSpec[] = [
+      { provider: 'telegram', workforce: 'old', credentials: { token: '1:x' } },
+    ];
+    let open!: () => void;
+    const gate = new Promise<void>(resolve => (open = resolve));
+    const { timbal, runtimeFetchCount, projectFetchCount } = makeTimbal(
+      () => specs,
+      () => gate
+    );
+    const env = { TIMBAL_PROJECT_ID: '248' };
+    const app = new Elysia().use(timbalConfigRefresh({ timbal }));
+    let hookRuns = 0;
+    registerConfigRefreshHook('test-hook', () => {
+      hookRuns += 1;
+    });
+
+    // A refresh starts; its warm fetch reads the config before the change.
+    expect((await post(app, 'svc-secret')).status).toBe(202);
+    expect(runtimeFetchCount()).toBe(1);
+    // The change lands, and its push joins the running refresh. Both pushes
+    // are answered at once, while the warm fetch is still held.
+    specs = [{ provider: 'telegram', workforce: 'new', credentials: { token: '1:x' } }];
+    expect((await post(app, 'svc-secret')).status).toBe(202);
+    expect(hookRuns).toBe(0);
+
+    open();
+    await settle();
+    expect(hookRuns).toBe(1); // joined, not run twice
+    // The warm fetch's old config was not cached: the lookup fetches again.
+    expect((await resolveChannelBindings(timbal, { env })).map(b => b.workforce)).toEqual(['new']);
+    expect(runtimeFetchCount()).toBe(2);
+    // Same for the project payload.
+    await getCachedProject(timbal);
+    expect(projectFetchCount()).toBe(2);
   });
 
   test('timbalAuth + explicit timbalConfigRefresh does not double-run hooks', async () => {

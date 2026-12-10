@@ -951,6 +951,64 @@ describe('teams attachments through the channel pipeline', () => {
   });
 });
 
+describe('teams in dynamic mode', () => {
+  test('an activity carrying WhatsApp-shaped fields is acked and run as before', async () => {
+    // Platform bindings use the default Bot Framework metadata URL.
+    const mock = globalThis.fetch;
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = input instanceof Request ? input.url : String(input);
+      if (url === 'https://login.botframework.com/v1/.well-known/openidconfiguration') {
+        return jsonResponse({ jwks_uri: JWKS_URL });
+      }
+      return mock(input, init);
+    }) as typeof fetch;
+    const invocations: Record<string, unknown>[] = [];
+    const timbal = {
+      workforce: {
+        get: () => ({
+          // eslint-disable-next-line require-yield
+          async *events(input: Record<string, unknown>) {
+            invocations.push(input);
+          },
+        }),
+      },
+    } as unknown as Timbal;
+    const app = new Elysia().use(
+      timbalChannels({
+        timbal,
+        channelSpecs: [
+          {
+            provider: 'teams',
+            workforce: 'a',
+            credentials: { app_id: APP_ID, app_password: APP_PASSWORD },
+          },
+        ],
+        // Linked without env id: no origin, so mount provisioning never probes.
+        env: { TIMBAL_PROJECT_ID: '248' },
+      }),
+    );
+    // The adapter checks the token against the real clock here.
+    const nowSec = Math.floor(Date.now() / 1000);
+    const jwt = await signJwt(keyPair.privateKey, claims({ exp: nowSec + 3600, nbf: nowSec - 60 }));
+    const change = { field: 'messages', value: { metadata: { phone_number_id: '999' } } };
+    const activity = activityFixture({
+      object: 'whatsapp_business_account',
+      entry: [{ id: '900', changes: [change] }],
+    });
+
+    const res = await app.handle(
+      new Request('http://localhost/channels/a/teams', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${jwt}`, 'content-type': 'application/json' },
+        body: JSON.stringify(activity),
+      }),
+    );
+    expect(res.status).toBe(200);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(invocations).toEqual([{ prompt: 'hello there' }]);
+  });
+});
+
 // ── WebM track lists ──
 
 /** EBML size: 1 to 3 bytes is plenty here. */
