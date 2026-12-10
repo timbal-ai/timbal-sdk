@@ -13,7 +13,7 @@ import { clearRuntimeChannelsCache } from '../channels/runtime';
 import { unavailableAttachmentNote, unsupportedAttachmentNote } from '../channels/attachments';
 import { deriveTelegramSecretToken } from '../channels/adapters/telegram';
 import { whatsapp } from '../channels/adapters/whatsapp';
-import { clearConfigRefreshHooks } from '../config/refresh';
+import { clearConfigRefreshHooks, refreshPlatformConfig } from '../config/refresh';
 import { TimbalApiError } from '../lib/api';
 import type { Timbal } from '../lib/timbal';
 import type { ProjectChannelSpec } from '../types';
@@ -2164,9 +2164,10 @@ describe('timbalChannels: several WhatsApp numbers on one agent', () => {
     );
     expect(hub.status).toBe(405);
 
-    // Number 100's message on 200's URL is acked but not answered by either.
+    // Number 100's message on 200's URL: 200's binding would drop it, so it
+    // is refused rather than acked as delivered.
     const crossed = await forward(app, `${SHARED}/200`, envelope(change('100', 'wamid.F')));
-    expect(crossed.status).toBe(200);
+    expect(crossed.status).toBe(404);
 
     // Number 100's own URL answers it.
     await forward(app, `${SHARED}/100`, envelope(change('100', 'wamid.G')));
@@ -2515,5 +2516,249 @@ describe('timbalChannels: several WhatsApp numbers on one agent', () => {
 
     expect(skipped).toEqual(['100:missing-credentials', '200:missing-credentials']);
     expect(sends.map((s) => s.from)).toEqual(['300', '300']);
+  });
+
+  describe('a forward naming a number this process does not hold', () => {
+    /** A `messages` change of number `phoneNumberId` carrying `value` instead of a text message. */
+    function rawChange(phoneNumberId: string, value: Record<string, unknown>) {
+      return {
+        field: 'messages',
+        value: {
+          messaging_product: 'whatsapp',
+          metadata: { display_phone_number: '15550000000', phone_number_id: phoneNumberId },
+          ...value,
+        },
+      };
+    }
+
+    const rawEnvelope = (...changes: unknown[]) => ({
+      object: 'whatsapp_business_account',
+      entry: [{ id: '900', changes }],
+    });
+
+    test('is answered 404 on the shared and the per-number route, and nothing is claimed', async () => {
+      // The platform has the agent on number 200; this process still has 100.
+      const { app, invocations, errors } = mount([platformSpec('joi', '100')]);
+
+      const toNew = envelope(change('200', 'wamid.N1', 'to the new number'));
+      expect((await forward(app, SHARED, toNew)).status).toBe(404);
+      expect((await forward(app, `${SHARED}/100`, toNew)).status).toBe(404);
+      // A delivery that also carries a known number's message is refused whole.
+      const toOld = change('100', 'wamid.N2', 'to the old number');
+      expect((await forward(app, SHARED, envelope(toOld, change('200', 'wamid.N3')))).status).toBe(
+        404,
+      );
+      await settle();
+
+      expect(invocations).toEqual([]);
+      expect(sends).toEqual([]);
+      expect(errors).toEqual([]);
+
+      // Nothing was claimed: the known number's message is answered when it comes again.
+      expect((await forward(app, SHARED, envelope(toOld))).status).toBe(200);
+      await settle();
+      expect(sends.map((s) => [s.from, s.token, s.text])).toEqual([
+        ['100', 'Bearer token-100', 're: to the old number'],
+      ]);
+    });
+
+    test('a known number is answered as before; a number skipped for its token is not held', async () => {
+      const withoutToken = { ...platformSpec('joi', '200'), credentials: null };
+      const { app, invocations } = mount([platformSpec('joi', '100'), withoutToken]);
+
+      const status = async (path: string, number: string, id: string) =>
+        (await forward(app, path, envelope(change(number, id)))).status;
+
+      expect(await status(SHARED, '100', 'wamid.K1')).toBe(200);
+      expect(await status(`${SHARED}/100`, '100', 'wamid.K2')).toBe(200);
+      // Number 200 has no live binding here, on its own route as on the shared one.
+      expect(await status(SHARED, '200', 'wamid.K3')).toBe(404);
+      expect(await status(`${SHARED}/200`, '200', 'wamid.K4')).toBe(404);
+      await settle();
+
+      expect(invocations).toHaveLength(2);
+      expect(sends.map((s) => [s.from, s.token])).toEqual([
+        ['100', 'Bearer token-100'],
+        ['100', 'Bearer token-100'],
+      ]);
+    });
+
+    test('is answered once the refresh brings the number in', async () => {
+      // Platform-linked: bindings come from the runtime config, cached.
+      const runtime = [platformSpec('joi', '100')];
+      const { timbal } = makePlatformTimbal(new Error('not used'), runtime);
+      const { timbal: agent, invocations } = makeTimbal((input) => [
+        { type: 'OUTPUT', output: `re: ${String(input.prompt)}` },
+      ]);
+      (timbal as unknown as Record<string, unknown>).workforce = agent.workforce;
+      const { app } = mount([], { timbal, channelSpecs: undefined });
+
+      expect((await forward(app, SHARED, envelope(change('100', 'wamid.R1')))).status).toBe(200);
+
+      // The number is replaced platform-side; the deployment's cache is still warm.
+      runtime.splice(0, 1, platformSpec('joi', '200'));
+      const toNew = envelope(change('200', 'wamid.R2', 'to the new number'));
+      expect((await forward(app, SHARED, toNew)).status).toBe(404);
+
+      // The platform's push evicts; Meta's retry of the same message is answered.
+      await refreshPlatformConfig();
+      expect((await forward(app, SHARED, toNew)).status).toBe(200);
+      await settle();
+
+      expect(invocations).toHaveLength(2);
+      expect(sends.sort(byNumber).map((s) => [s.from, s.token, s.text])).toEqual([
+        ['100', 'Bearer token-100', 're: hola'],
+        ['200', 'Bearer token-200', 're: to the new number'],
+      ]);
+    });
+
+    test('message types the adapter does not handle, and statuses, are acked 200 for a known number', async () => {
+      const { app, invocations, errors } = mount([
+        platformSpec('joi', '100'),
+        platformSpec('joi', '200'),
+      ]);
+      const sticker = rawChange('100', {
+        contacts: [{ wa_id: USER, profile: { name: 'Dani' } }],
+        messages: [
+          {
+            from: USER,
+            id: 'wamid.ST',
+            timestamp: '1700000000',
+            type: 'sticker',
+            sticker: { id: 'media-1' },
+          },
+        ],
+      });
+      const delivered = rawChange('200', {
+        statuses: [{ id: 'wamid.out.1', status: 'delivered', recipient_id: USER }],
+      });
+
+      for (const path of [SHARED, `${SHARED}/100`]) {
+        expect((await forward(app, path, rawEnvelope(sticker))).status).toBe(200);
+      }
+      for (const path of [SHARED, `${SHARED}/200`]) {
+        expect((await forward(app, path, rawEnvelope(delivered))).status).toBe(200);
+      }
+      await settle();
+
+      expect(invocations).toEqual([]);
+      expect(sends).toEqual([]);
+      expect(errors).toEqual([]);
+    });
+
+    test('bindings Meta calls directly, and static mode, still ack it', async () => {
+      const silent = makeTimbal(() => []);
+      const toOther = envelope(change('999', 'wamid.O1'));
+
+      // A number set up by hand (dynamic mode).
+      const manual = mount([manualSpec('joi', '500')], { timbal: silent.timbal });
+      expect((await fromMeta(manual.app, SHARED, toOther)).status).toBe(200);
+
+      // Env conventions.
+      const envApp = new Elysia().use(
+        timbalChannels({
+          timbal: silent.timbal,
+          env: {
+            PUBLIC_ORIGIN: 'https://app.example.com',
+            CHANNELS_WORKFORCE: 'joi',
+            WHATSAPP_ACCESS_TOKEN: 'token-700',
+            WHATSAPP_PHONE_NUMBER_ID: '700',
+            WHATSAPP_APP_SECRET: META_APP_SECRET,
+            WHATSAPP_VERIFY_TOKEN: 'verify-me',
+          },
+        }),
+      );
+      expect((await fromMeta(envApp, SHARED, toOther)).status).toBe(200);
+
+      // Hand-written bindings, even a platform-routed adapter with a key.
+      const adapter = whatsapp({
+        accessToken: 'token-100',
+        phoneNumberId: '100',
+        platformSecret: PROJECT_SECRET,
+        expectedPhoneNumberId: '100',
+      });
+      const staticApp = new Elysia().use(
+        timbalChannels({
+          timbal: silent.timbal,
+          bindings: [{ adapter, workforce: 'joi', key: '100' }],
+        }),
+      );
+      expect((await forward(staticApp, SHARED, toOther)).status).toBe(200);
+      await settle();
+
+      expect(silent.invocations).toEqual([]);
+      expect(sends).toEqual([]);
+    });
+
+    test('Telegram and Slack deliveries are not read for WhatsApp numbers', async () => {
+      const silent = makeTimbal(() => []);
+      const { app } = mount(
+        [
+          {
+            provider: 'telegram',
+            workforce: 'joi',
+            credentials: { token: '1:abc', secret_token: 'shh' },
+          },
+          {
+            provider: 'slack',
+            workforce: 'joi',
+            credentials: { bot_token: 'xoxb-1', signing_secret: 'slack-secret' },
+          },
+        ],
+        { timbal: silent.timbal },
+      );
+      // WhatsApp-shaped fields naming a number nobody holds.
+      const whatsappFields = rawEnvelope(rawChange('999', {}));
+
+      const telegramRes = await app.handle(
+        new Request('http://localhost/channels/joi/telegram', {
+          method: 'POST',
+          headers: { 'x-telegram-bot-api-secret-token': 'shh' },
+          body: JSON.stringify({
+            ...whatsappFields,
+            update_id: 10,
+            message: {
+              message_id: 1,
+              chat: { id: 42 },
+              from: { id: 7, first_name: 'Dani' },
+              text: 'from telegram',
+            },
+          }),
+        }),
+      );
+      expect(telegramRes.status).toBe(200);
+
+      const slackBody = JSON.stringify({
+        ...whatsappFields,
+        type: 'event_callback',
+        event_id: 'Ev1',
+        event: {
+          type: 'message',
+          channel: 'D1',
+          channel_type: 'im',
+          user: 'U1',
+          text: 'from slack',
+          ts: '1700000000.000100',
+        },
+      });
+      const ts = String(Math.floor(Date.now() / 1000));
+      const slackSignature = createHmac('sha256', 'slack-secret')
+        .update(`v0:${ts}:${slackBody}`)
+        .digest('hex');
+      const slackRes = await app.handle(
+        new Request('http://localhost/channels/joi/slack', {
+          method: 'POST',
+          headers: { 'x-slack-request-timestamp': ts, 'x-slack-signature': `v0=${slackSignature}` },
+          body: slackBody,
+        }),
+      );
+      expect(slackRes.status).toBe(200);
+      await settle();
+
+      expect(silent.invocations.map((i) => i.input.prompt).sort()).toEqual([
+        'from slack',
+        'from telegram',
+      ]);
+    });
   });
 });

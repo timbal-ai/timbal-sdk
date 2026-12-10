@@ -138,6 +138,30 @@ interface WhatsAppWebhook {
   }>;
 }
 
+/**
+ * The business numbers a WhatsApp webhook body names: every
+ * `entry[].changes[].value.metadata.phone_number_id`, whatever the change's
+ * field, without repeats. `[]` for a body that isn't a WhatsApp Business
+ * Account envelope or names no number.
+ */
+export function whatsappPhoneNumberIds(rawBody: string): string[] {
+  let envelope: WhatsAppWebhook | null;
+  try {
+    envelope = JSON.parse(rawBody) as WhatsAppWebhook | null;
+  } catch {
+    return [];
+  }
+  if (envelope?.object !== 'whatsapp_business_account') return [];
+  const ids = new Set<string>();
+  for (const entry of Array.isArray(envelope.entry) ? envelope.entry : []) {
+    for (const change of Array.isArray(entry?.changes) ? entry.changes : []) {
+      const id = change?.value?.metadata?.phone_number_id;
+      if (typeof id === 'string' && id) ids.add(id);
+    }
+  }
+  return [...ids];
+}
+
 /** The media object of an image, document or audio message. */
 interface WhatsAppMedia {
   /** Media id, exchanged for a short-lived download URL (`GET /{id}`). */

@@ -12,6 +12,7 @@ import {
 } from '../channels/attachments';
 import { parseEmail, type EmailAttachment } from '../channels/email';
 import { WorkforceTextCollector } from '../channels/collect';
+import { whatsappPhoneNumberIds } from '../channels/adapters/whatsapp';
 import { channelBindingsFromEnv } from '../channels/env';
 import { resolvePublicOrigin } from '../channels/origin';
 import {
@@ -581,15 +582,18 @@ export function timbalChannels(options: TimbalChannelsOptions = {}): any {
    * dedupe stops doubles. With one candidate this is the plain
    * verify → parse → process.
    *
+   * `dynamic` is set on dynamic-mode routes, where a binding's `key` is the
+   * `phone_number_id` of a platform-routed WhatsApp number. Its
    * `platformNumbers` is how many platform-routed numbers the project has
-   * for this provider, across all its agents, live or skipped (dynamic mode;
-   * 0 in static mode): a message that names no number is answered only when
-   * it can be for one number alone.
+   * for this provider, across all its agents, live or skipped: a message
+   * that names no number is answered only when it can be for one number
+   * alone. A platform forward naming a number that no accepting binding
+   * holds is answered 404 (see below).
    */
   async function handleWebhook(
     candidates: ChannelBinding[],
     request: Request,
-    platformNumbers = 0,
+    dynamic?: { platformNumbers: number },
   ): Promise<Response> {
     // Read the body once, as text — signature verification (Slack HMAC /
     // WhatsApp X-Hub-Signature-256) needs the exact raw bytes, and a Request
@@ -622,6 +626,27 @@ export function timbalChannels(options: TimbalChannelsOptions = {}): any {
       return new Response(null, { status: 200 });
     }
 
+    // The platform forwards a number's messages to the agent it has the
+    // number on. When only platform numbers accepted the delivery and a
+    // change names a number none of them holds, this process's bindings are
+    // behind the platform's (a number replaced, or disconnected and another
+    // connected, within the cache TTL): the adapters would drop the
+    // message, and a 200 would tell the platform it was delivered. A 404
+    // has the platform release it, and Meta retries until the binding is
+    // here. Checked on the numbers the body names, never on "no events":
+    // message types the adapter doesn't handle parse to none, and a retry
+    // would not change that. Bindings Meta calls directly (set up by hand,
+    // env) and other providers are acked as before.
+    if (
+      dynamic &&
+      accepted.every((b) => b.adapter.provider === 'whatsapp' && b.key !== undefined)
+    ) {
+      const held = new Set(accepted.map((b) => b.key));
+      if (whatsappPhoneNumberIds(req.rawBody).some((id) => !held.has(id))) {
+        return new Response('Unknown WhatsApp number', { status: 404 });
+      }
+    }
+
     // A message that could be for more than one number must say which
     // (`scope`, the WhatsApp `metadata.phone_number_id`); one that doesn't
     // is dropped, never answered from an arbitrary number. Platform
@@ -631,7 +656,10 @@ export function timbalChannels(options: TimbalChannelsOptions = {}): any {
     // platform numbers, whichever agent holds it, including one skipped for
     // a missing token.
     const platformAccepted = accepted.some((b) => b.key !== undefined);
-    const owners = Math.max(accepted.length, platformAccepted ? platformNumbers : 0);
+    const owners = Math.max(
+      accepted.length,
+      platformAccepted ? (dynamic?.platformNumbers ?? 0) : 0,
+    );
     for (const binding of accepted) {
       const events = await binding.adapter.parse(req);
       for (const event of events) {
@@ -785,7 +813,7 @@ export function timbalChannels(options: TimbalChannelsOptions = {}): any {
     async ({ request, params }) => {
       const targets = await resolveDynamicTargets(params.workforce, params.provider);
       if (targets instanceof Response) return targets;
-      return handleWebhook(targets.candidates, request, targets.platformNumbers);
+      return handleWebhook(targets.candidates, request, targets);
     },
     { detail: { hide: true } },
   );
@@ -796,7 +824,7 @@ export function timbalChannels(options: TimbalChannelsOptions = {}): any {
     async ({ request, params }) => {
       const targets = await resolveDynamicTargets(params.workforce, params.provider);
       if (targets instanceof Response) return targets;
-      return handleWebhook(targets.candidates, request, targets.platformNumbers);
+      return handleWebhook(targets.candidates, request, targets);
     },
     { detail: { hide: true } },
   );
@@ -815,7 +843,7 @@ export function timbalChannels(options: TimbalChannelsOptions = {}): any {
         params.binding,
       );
       if (targets instanceof Response) return targets;
-      return handleWebhook(targets.candidates, request, targets.platformNumbers);
+      return handleWebhook(targets.candidates, request, targets);
     },
     { detail: { hide: true } },
   );
@@ -829,7 +857,7 @@ export function timbalChannels(options: TimbalChannelsOptions = {}): any {
         params.binding,
       );
       if (targets instanceof Response) return targets;
-      return handleWebhook(targets.candidates, request, targets.platformNumbers);
+      return handleWebhook(targets.candidates, request, targets);
     },
     { detail: { hide: true } },
   );
