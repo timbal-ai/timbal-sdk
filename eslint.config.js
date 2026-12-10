@@ -4,6 +4,11 @@ import tsparser from '@typescript-eslint/parser';
 
 export default [
   js.configs.recommended,
+  // Turns off the core rules TypeScript already checks (no-undef on type
+  // names such as RequestInfo or CryptoKey, no-redeclare on overloads, ...).
+  // `recommended.rules` below holds only the plugin's own rules, not the
+  // `eslint-recommended` part its legacy config extends.
+  tseslint.configs['flat/eslint-recommended'],
   {
     files: ['**/*.ts', '**/*.tsx'],
     languageOptions: {

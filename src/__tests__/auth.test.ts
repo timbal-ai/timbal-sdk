@@ -175,7 +175,7 @@ describe('refreshToken', () => {
     );
     global.fetch = mockFetch as unknown as typeof global.fetch;
 
-    const tokens = await refreshToken(mockApiClient, 'old-refresh-token');
+    await refreshToken(mockApiClient, 'old-refresh-token');
 
     expect(mockFetch).toHaveBeenCalledTimes(1);
     const [url, opts] = mockFetch.mock.calls[0] as [string, RequestInit];

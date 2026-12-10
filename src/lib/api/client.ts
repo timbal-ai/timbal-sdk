@@ -8,6 +8,7 @@ import { sleep, buildQueryString } from '../utils';
 // The build step keeps `node:*` as externals (`--target node`).
 // Browser consumers should use the `"browser"` export condition in
 // package.json, which points to a build that tree-shakes these away.
+// eslint-disable-next-line @typescript-eslint/no-require-imports -- deliberate, see above
 function nodeRequire(id: string): any { try { return require(id); } catch { return null; } }
 
 // ── Profile config loader ──

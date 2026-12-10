@@ -254,6 +254,7 @@ describe('Integration Tests — integrations.catalog', () => {
       }
 
       let disableResult: { provider: string } | null = null;
+      let restoreError: unknown;
       try {
         disableResult = await ctx.timbal.integrations.catalog.disable(target.provider);
         console.log(`[integrations] disable(${target.provider}) → ${JSON.stringify(disableResult)}`);
@@ -282,9 +283,13 @@ describe('Integration Tests — integrations.catalog', () => {
             `[integrations] FAILED to re-enable ${target.provider} — ` +
             `org state may be left disabled: ${(e as Error).message}`,
           );
-          throw e;
+          restoreError = e;
         }
       }
+      // Reached only when the checks above passed: a failed restore still
+      // fails the test, without hiding an earlier failure (no throw in
+      // `finally`).
+      if (restoreError) throw restoreError;
     },
     30_000,
   );
