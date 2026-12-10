@@ -202,8 +202,10 @@ describe('timbalConfigRefresh endpoint', () => {
     ]);
     // The second and third calls joined the first, and share one extra pass.
     expect(hookRuns).toBe(2);
-    expect(runtimeFetchCount()).toBe(2);
-    expect(projectFetchCount()).toBe(2);
+    // The first pass's warm started after all three calls evicted, so the
+    // extra pass keeps what it fetched.
+    expect(runtimeFetchCount()).toBe(1);
+    expect(projectFetchCount()).toBe(1);
 
     // A later call starts a refresh of its own.
     await refreshPlatformConfig({ timbal });
@@ -327,6 +329,44 @@ describe('timbalConfigRefresh endpoint', () => {
     gates[2]!();
     await settle();
     expect(settled).toEqual(['first', 'during pass 1', 'during pass 2']);
+  });
+
+  test('a hook that calls refresh before its first await queues a pass, never overlaps one', async () => {
+    // No warm: the first hook of a pass is reached without any await before it.
+    const events: string[] = [];
+    const ends: Array<() => void> = [];
+    let passes = 0;
+    registerConfigRefreshHook('reentrant', () => {
+      const n = ++passes;
+      events.push(`start ${n}`);
+      // Passes 1 and 2 (pass 2 is started by pass 1's hand-over) call back
+      // synchronously, like a hook whose work triggers another refresh.
+      if (n <= 2) void refreshPlatformConfig();
+      return new Promise<void>(resolve => {
+        const end = () => {
+          events.push(`end ${n}`);
+          resolve();
+        };
+        ends.push(end);
+        releases.push(end);
+      });
+    });
+
+    void refreshPlatformConfig();
+    await settle();
+    expect(events).toEqual(['start 1']);
+
+    ends[0]!();
+    await settle();
+    expect(events).toEqual(['start 1', 'end 1', 'start 2']);
+
+    ends[1]!();
+    await settle();
+    expect(events).toEqual(['start 1', 'end 1', 'start 2', 'end 2', 'start 3']);
+
+    ends[2]!();
+    await settle();
+    expect(passes).toBe(3);
   });
 
   test('a push that lands while the hooks run gets one more pass: the hooks see the change', async () => {

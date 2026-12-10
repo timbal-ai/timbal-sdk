@@ -98,18 +98,20 @@ let queued: QueuedPass | null = null;
 
 /** Start a pass; when it ends, start the queued one, if any, in the same step. */
 function startPass(options: RefreshPlatformConfigOptions): Promise<void> {
-  const pass = (async () => {
-    try {
-      await refreshPass(options);
-    } finally {
+  // The work starts a microtask later, once `running` is set: without warm,
+  // the first hook would otherwise run before it, and a hook that calls
+  // `refreshPlatformConfig` before its first `await` would start a pass
+  // alongside this one instead of queuing behind it.
+  const pass = Promise.resolve()
+    .then(() => refreshPass(options))
+    .finally(() => {
       // In the same step as the check, so a call that arrives later finds
       // the next pass running (and queues behind it) or none.
       const next = queued;
       queued = null;
       running = null;
       if (next) next.follow(startPass(next.options));
-    }
-  })();
+    });
   running = pass;
   return pass;
 }
