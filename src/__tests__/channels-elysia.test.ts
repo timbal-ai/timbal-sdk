@@ -1730,6 +1730,29 @@ describe('resolveChannelBindings', () => {
     ]);
   });
 
+  test('a channelSpecs override drops disabled and malformed entries, like the runtime config', async () => {
+    const { timbal, fetchCount, runtimeFetchCount } = makePlatformTimbal(
+      new Error('must not be fetched'),
+    );
+    const bindings = await resolveChannelBindings(timbal, {
+      channelSpecs: [
+        { provider: 'telegram', workforce: 'joi', credentials: { token: '1:a' } },
+        { provider: 'telegram', workforce: 'ada', enabled: false, credentials: { token: '2:b' } },
+        { provider: '', workforce: 'x' },
+      ],
+      env: { TIMBAL_PROJECT_ID: '248' },
+    });
+    expect(bindings.map((b) => b.workforce)).toEqual(['joi']);
+    expect([fetchCount(), runtimeFetchCount()]).toEqual([0, 0]);
+
+    // All disabled is still an authoritative "none", not a fallback.
+    const none = await resolveChannelBindings(timbal, {
+      channelSpecs: [{ provider: 'telegram', workforce: 'joi', enabled: false }],
+      env: { TIMBAL_PROJECT_ID: '248', TELEGRAM_BOT_TOKEN: '1:a', CHANNELS_WORKFORCE: 'joi' },
+    });
+    expect(none).toEqual([]);
+  });
+
   test('runtime empty array is authoritative: all off, even with env creds present', async () => {
     const { timbal } = makePlatformTimbal({}, []);
     const bindings = await resolveChannelBindings(timbal, { env: TG_ENV });
@@ -2325,6 +2348,56 @@ describe('timbalChannels: several WhatsApp numbers on one agent', () => {
     await forward(app, SHARED, envelope(change('100', 'wamid.X3')));
     await settle();
     expect(sends.map((s) => s.from)).toEqual(['100']);
+  });
+
+  test("numbers on the project's other agents count too: a delivery naming no number is dropped", async () => {
+    // Sales and Support each hold one number; the forward secret is the
+    // project's. Sales' number live, then skipped for a missing token.
+    for (const sales of [
+      platformSpec('sales', '100'),
+      { ...platformSpec('sales', '100'), credentials: null },
+    ]) {
+      sends = [];
+      const { app, invocations, errors } = mount([sales, platformSpec('support', '200')]);
+
+      for (const [path, id] of [
+        ['/channels/support/whatsapp', 'wamid.S1'],
+        ['/channels/support/whatsapp/200', 'wamid.S2'],
+      ] as const) {
+        expect((await forward(app, path, envelope(change(null, id)))).status).toBe(200);
+      }
+      await settle();
+
+      expect(invocations).toEqual([]);
+      expect(sends).toEqual([]);
+      expect(errors).toHaveLength(2);
+      for (const err of errors) expect(String(err)).toContain('Message dropped');
+
+      // A message naming Support's number is answered by Support.
+      await forward(app, '/channels/support/whatsapp', envelope(change('200', 'wamid.S3')));
+      await settle();
+      expect(invocations.map((i) => i.identifier)).toEqual(['support']);
+      expect(sends.map((s) => [s.from, s.token])).toEqual([['200', 'Bearer token-200']]);
+      clearConfigRefreshHooks();
+    }
+  });
+
+  test('disabled numbers in a channelSpecs override get no route and own no messages', async () => {
+    const { app, errors } = mount([
+      platformSpec('joi', '100'),
+      { ...platformSpec('joi', '200'), enabled: false },
+      { ...platformSpec('joi', '300'), enabled: false, credentials: null },
+    ]);
+
+    expect((await forward(app, `${SHARED}/200`, envelope(change('200', 'wamid.D1')))).status).toBe(
+      404,
+    );
+    // The only enabled number answers a delivery that names none.
+    await forward(app, SHARED, envelope(change(null, 'wamid.D2')));
+    await settle();
+
+    expect(sends.map((s) => [s.from, s.token])).toEqual([['100', 'Bearer token-100']]);
+    expect(errors).toEqual([]);
   });
 
   test('a number set up by hand keeps one conversation with or without metadata', async () => {

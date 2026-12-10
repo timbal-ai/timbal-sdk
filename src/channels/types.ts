@@ -104,9 +104,9 @@ export interface ChannelEvent {
    * conversationId)`, so the same end user writing to two numbers of one
    * agent has two conversations; an event whose payload names no account
    * uses its adapter's {@link ChannelAdapter.scope}. When a delivery could be
-   * for several bindings (an agent with several platform-routed WhatsApp
-   * numbers, on either of its URLs), an event without a scope is dropped
-   * rather than answered from an arbitrary one.
+   * for several bindings (a project with several platform-routed WhatsApp
+   * numbers, on one agent or across agents, on any of their URLs), an event
+   * without a scope is dropped rather than answered from an arbitrary one.
    */
   scope?: string;
   /** Sender's id in the channel's namespace (Slack user id, Telegram from.id). */

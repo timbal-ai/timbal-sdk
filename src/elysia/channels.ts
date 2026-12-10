@@ -17,6 +17,7 @@ import { resolvePublicOrigin } from '../channels/origin';
 import {
   channelSpecKey,
   channelSpecsFromProject,
+  filterChannelSpecs,
   materializeChannelBindings,
   type SkippedChannelSpec,
 } from '../channels/config';
@@ -82,6 +83,7 @@ export interface TimbalChannelsOptions {
   /**
    * Platform channel specs override (tests / local dev) — skips the platform
    * fetch in dynamic mode, mirroring `timbalAuth`'s `authConfig` override.
+   * Disabled and malformed entries are dropped, as in the runtime config.
    */
   channelSpecs?: ProjectChannelSpec[];
   /** TTL for the cached platform-config fetches, ms. @default 60000 */
@@ -204,7 +206,9 @@ export async function resolveChannelBindings(
   if (options.bindings) return options.bindings;
   const env = options.env ?? process.env;
 
-  let specs = options.channelSpecs ?? null;
+  // The override drops disabled and malformed entries, like the runtime
+  // config: a disabled number gets no route and owns no messages.
+  let specs = options.channelSpecs ? filterChannelSpecs(options.channelSpecs) : null;
   if (!specs && env.TIMBAL_PROJECT_ID) {
     try {
       specs = await getCachedRuntimeChannels(timbal, {
@@ -577,10 +581,10 @@ export function timbalChannels(options: TimbalChannelsOptions = {}): any {
    * dedupe stops doubles. With one candidate this is the plain
    * verify → parse → process.
    *
-   * `platformNumbers` is how many platform-routed numbers the agent has for
-   * this provider, live or skipped (dynamic mode; 0 in static mode): a
-   * message that names no number is answered only when it can be for one
-   * number alone.
+   * `platformNumbers` is how many platform-routed numbers the project has
+   * for this provider, across all its agents, live or skipped (dynamic mode;
+   * 0 in static mode): a message that names no number is answered only when
+   * it can be for one number alone.
    */
   async function handleWebhook(
     candidates: ChannelBinding[],
@@ -621,10 +625,11 @@ export function timbalChannels(options: TimbalChannelsOptions = {}): any {
     // A message that could be for more than one number must say which
     // (`scope`, the WhatsApp `metadata.phone_number_id`); one that doesn't
     // is dropped, never answered from an arbitrary number. Platform
-    // forwards are signed with the project secret, which all the agent's
-    // platform numbers share, and the signature doesn't cover the URL: on
-    // either route, a platform delivery could be for any of the agent's
-    // platform numbers, including one skipped for a missing token.
+    // forwards are signed with the project secret, which every platform
+    // number of the project shares, and the signature doesn't cover the URL:
+    // on any route, a platform delivery could be for any of the project's
+    // platform numbers, whichever agent holds it, including one skipped for
+    // a missing token.
     const platformAccepted = accepted.some((b) => b.key !== undefined);
     const owners = Math.max(accepted.length, platformAccepted ? platformNumbers : 0);
     for (const binding of accepted) {
@@ -636,9 +641,9 @@ export function timbalChannels(options: TimbalChannelsOptions = {}): any {
             try {
               options.onError?.(
                 new Error(
-                  `Message dropped: workforce "${binding.workforce}" has ${owners} ` +
-                    `${event.provider} bindings this delivery could be for, and it does ` +
-                    `not say which (WhatsApp: no metadata.phone_number_id)`,
+                  `Message dropped on workforce "${binding.workforce}": the project has ` +
+                    `${owners} ${event.provider} bindings this delivery could be for, and it ` +
+                    `does not say which (WhatsApp: no metadata.phone_number_id)`,
                 ),
                 event,
               );
@@ -714,8 +719,9 @@ export function timbalChannels(options: TimbalChannelsOptions = {}): any {
 
   /**
    * Every binding of `(workforce, provider)`, and how many distinct
-   * platform-routed numbers the agent has for it, live or skipped (a number
-   * whose token is missing still owns its messages); or a 404 / 503.
+   * platform-routed numbers the project has for the provider, across all its
+   * agents, live or skipped (a number whose token is missing still owns its
+   * messages); or a 404 / 503.
    */
   async function resolveDynamicTargets(
     workforce: string,
@@ -743,10 +749,14 @@ export function timbalChannels(options: TimbalChannelsOptions = {}): any {
       (b) => b.workforce === workforce && b.adapter.provider === provider,
     );
     if (candidates.length === 0) return new Response('Unknown channel', { status: 404 });
+    // Every platform number of the project for this provider, whichever
+    // agent holds it: they all share the forward secret.
     const numbers = new Set<string>();
-    for (const b of candidates) if (b.key !== undefined) numbers.add(b.key);
+    for (const b of bindings) {
+      if (b.adapter.provider === provider && b.key !== undefined) numbers.add(b.key);
+    }
     for (const { spec } of skipped) {
-      if (spec.workforce !== workforce || spec.provider !== provider) continue;
+      if (spec.provider !== provider) continue;
       const key = channelSpecKey(spec);
       if (key !== undefined) numbers.add(key);
     }
