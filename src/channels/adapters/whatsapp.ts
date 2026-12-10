@@ -41,8 +41,9 @@ export interface WhatsAppAdapterOptions {
   /**
    * When set, inbound messages whose `metadata.phone_number_id` does not
    * match are dropped. Useful when one Meta app callback fans out to several
-   * bindings. Unset by default when constructing the adapter by hand; the
-   * platform and env bindings set it to {@link phoneNumberId}.
+   * bindings (several platform-routed numbers of one agent rely on it).
+   * Unset by default when constructing the adapter by hand; the platform and
+   * env bindings set it to {@link phoneNumberId}.
    */
   expectedPhoneNumberId?: string;
   /** Graph API origin. @default https://graph.facebook.com */
@@ -348,6 +349,9 @@ export function whatsapp(options: WhatsAppAdapterOptions): ChannelAdapter {
 
   return {
     provider: 'whatsapp',
+    // The number replies go out from; conversations of messages that don't
+    // name their number (no `metadata.phone_number_id`) are keyed on it.
+    scope: phoneNumberId,
 
     verify(req: WebhookRequest): Response | 'ok' {
       const method = (req.method ?? '').toUpperCase();
@@ -443,6 +447,9 @@ export function whatsapp(options: WhatsAppAdapterOptions): ChannelAdapter {
             events.push({
               provider: 'whatsapp',
               conversationId: message.from,
+              // The business number: one end user writing to two numbers of
+              // one agent has two conversations.
+              ...(phoneId ? { scope: phoneId } : {}),
               externalUserId: message.from,
               userDisplayName: contactName,
               text,

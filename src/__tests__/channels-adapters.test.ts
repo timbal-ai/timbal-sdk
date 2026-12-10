@@ -1837,4 +1837,21 @@ describe('whatsapp adapter (platform-routed)', () => {
       0,
     );
   });
+
+  test('scopes each event to the business number it arrived at', () => {
+    const [event] = adapter.parse(platformSigned(waTextEnvelope()));
+    expect(event!.scope).toBe(WA_PHONE_ID);
+    // The end user stays the conversation (delivery sends to it).
+    expect(event!.conversationId).toBe(WA_USER);
+
+    // No metadata.phone_number_id: the event names no number.
+    const envelope = waTextEnvelope();
+    delete (envelope.entry[0]!.changes[0]!.value as { metadata?: unknown }).metadata;
+    const [unscoped] = adapter.parse(platformSigned(envelope));
+    expect(unscoped).toBeDefined();
+    expect(unscoped!.scope).toBeUndefined();
+    // The adapter itself names the number it answers from: session
+    // continuity falls back to it for such events.
+    expect(adapter.scope).toBe(WA_PHONE_ID);
+  });
 });
