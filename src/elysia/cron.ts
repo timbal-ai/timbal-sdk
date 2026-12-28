@@ -240,6 +240,21 @@ function parseWait(raw: unknown): number {
 
 const json = (status: number, body: unknown) => Response.json(body, { status });
 
+/**
+ * The job name in a trigger URL, decoded exactly once. `params.name` won't do:
+ * Elysia 1.4.31+ leaves `%2F` encoded there, so a job named `reports/daily`
+ * would never be found.
+ */
+function triggeredJobName(request: Request, param: string): string {
+  const segment = /\/([^/]+)\/trigger\/?$/.exec(new URL(request.url).pathname)?.[1];
+  if (!segment) return param;
+  try {
+    return decodeURIComponent(segment);
+  } catch {
+    return param;
+  }
+}
+
 async function triggerJob(name: string, job: CronJobLike, waitMs: number): Promise<Response> {
   // croner's `trigger()` bypasses `protect`; enforce it here so the platform
   // never double-runs a job the user asked to serialize.
@@ -363,9 +378,10 @@ export function timbalCron(options: TimbalCronOptions = {}): any {
             return new Response('Unauthorized', { status: 401 });
           }
           const jobs = prepare(store, mode);
-          const job = jobs[params.name];
+          const name = triggeredJobName(request, params.name);
+          const job = jobs[name];
           if (!job) return json(404, { error: 'unknown_job' });
-          return triggerJob(params.name, job, parseWait(query.wait));
+          return triggerJob(name, job, parseWait(query.wait));
         },
         { detail: { hide: true } }
       )
