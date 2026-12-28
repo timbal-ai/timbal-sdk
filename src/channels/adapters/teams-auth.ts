@@ -58,7 +58,7 @@ const jsonToB64url = (value: unknown): string =>
 
 interface PemBlock {
   label: string;
-  der: Uint8Array;
+  der: Uint8Array<ArrayBuffer>;
   encrypted: boolean;
 }
 
@@ -83,7 +83,7 @@ function derLength(length: number): number[] {
   return [0x80 | bytes.length, ...bytes];
 }
 
-function derElement(tag: number, ...parts: Uint8Array[]): Uint8Array {
+function derElement(tag: number, ...parts: Uint8Array[]): Uint8Array<ArrayBuffer> {
   const length = parts.reduce((sum, part) => sum + part.byteLength, 0);
   const header = [tag, ...derLength(length)];
   const out = new Uint8Array(header.length + length);
@@ -102,7 +102,7 @@ const RSA_ALGORITHM_IDENTIFIER = new Uint8Array([
 ]);
 
 /** Wraps a PKCS#1 `RSAPrivateKey` in the PKCS#8 `PrivateKeyInfo` WebCrypto imports. */
-function pkcs1ToPkcs8(pkcs1: Uint8Array): Uint8Array {
+function pkcs1ToPkcs8(pkcs1: Uint8Array): Uint8Array<ArrayBuffer> {
   return derElement(
     0x30,
     new Uint8Array([0x02, 0x01, 0x00]),
@@ -111,7 +111,7 @@ function pkcs1ToPkcs8(pkcs1: Uint8Array): Uint8Array {
   );
 }
 
-function privateKeyInfo(pem: string): Uint8Array {
+function privateKeyInfo(pem: string): Uint8Array<ArrayBuffer> {
   const blocks = pemBlocks(pem);
   const key = blocks.find((b) => b.label.endsWith('PRIVATE KEY'));
   if (!key) {

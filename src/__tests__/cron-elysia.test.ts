@@ -159,6 +159,22 @@ describe('GET /__timbal/cron', () => {
 });
 
 describe('POST /__timbal/cron/:name/trigger', () => {
+  test('a name with a slash, encoded in the URL, finds its own job', async () => {
+    captureLogs();
+    const ran: string[] = [];
+    const app = track(
+      new Elysia()
+        .use(cron({ name: 'reports/daily', pattern: YEARLY, run: () => void ran.push('slash') }))
+        .use(cron({ name: 'reports%2Fdaily', pattern: YEARLY, run: () => void ran.push('literal') }))
+        .use(timbalCron({ timbal }))
+    );
+    expect((await trigger(app, 'reports/daily')).status).toBe(200);
+    expect(ran).toEqual(['slash']);
+    expect((await trigger(app, 'reports%2Fdaily')).status).toBe(200);
+    expect(ran).toEqual(['slash', 'literal']);
+    expect((await trigger(app, 'reports')).status).toBe(404);
+  });
+
   test('unknown job → 404', async () => {
     const app = track(new Elysia().use(timbalCron({ timbal })));
     const res = await trigger(app, 'ghost');
