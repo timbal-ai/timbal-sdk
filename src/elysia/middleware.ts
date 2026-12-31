@@ -10,6 +10,10 @@ import { resolveAuthConfig, resolveAuthMode } from '../auth/config';
 import { getPrefix } from '../auth/helpers';
 import { sdkConfigHandler } from './config-route';
 
+// Later application derives can replace the public `authConfig` and `token` fields.
+// Keep the SDK's decision on the request under a private key.
+const gatePassed = Symbol('timbal-gate-passed');
+
 const COOKIE_NAME = 'timbal_project_access_token';
 /** Not set by this SDK (refresh tokens live in localStorage). Cleared anyway if a host set it. */
 const REFRESH_COOKIE_NAME = 'timbal_project_refresh_token';
@@ -44,36 +48,6 @@ export function clearAuthCookie(cookie: Record<string, any>) {
   expireCookie(cookie, REFRESH_COOKIE_NAME);
 }
 
-/**
- * Token ingress check, shared by legacy and platform-authenticated modes.
- * Browser navigations to doc pages redirect to login; API calls get 401.
- * Returns a response body to short-circuit, or `undefined` to continue.
- */
-function tokenGate(
-  path: string,
-  token: string | null,
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  set: any,
-): { error: string } | undefined {
-  if (token) return;
-
-  const normalized = path.startsWith('/api/') ? path.slice(4) : path;
-
-  // Browser navigations to pages — redirect to login
-  if (normalized.startsWith('/docs') || normalized.startsWith('/api-spec')) {
-    const prefix = getPrefix(path);
-    set.status = 302;
-    set.headers = {
-      Location: `${prefix}/auth/login?return_to=${encodeURIComponent(path)}`,
-    };
-    return;
-  }
-
-  // API calls — return 401
-  set.status = 401;
-  return { error: 'Unauthorized' };
-}
-
 export function createAuthMiddleware(
   timbal: Timbal,
   options: TimbalAuthOptions = {},
@@ -101,6 +75,7 @@ export function createAuthMiddleware(
       // always run as the service identity (prevents accidental hybrid scoping).
       if (authConfig && !authConfig.enabled) {
         return {
+          [gatePassed]: true,
           token: null,
           timbal,
           session: null,
@@ -119,6 +94,7 @@ export function createAuthMiddleware(
       });
       const scopedTimbal = auth ? timbal.as(auth.token) : timbal;
       return {
+        [gatePassed]: !!auth?.token || (!enforce && isLocalDev()),
         token: auth?.token ?? null,
         timbal: scopedTimbal,
         session: auth?.session ?? null,
@@ -127,23 +103,25 @@ export function createAuthMiddleware(
       };
     })
     .onBeforeHandle({ as: 'global' }, (ctx) => {
-      const { path, token, set, authConfig, [sdkConfigHandler]: sdkHandler } = ctx as unknown as {
-        [sdkConfigHandler]?: boolean;
-        path: string;
-        token: string | null;
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        set: any;
-        authConfig: ProjectAuthConfig | null;
-      };
+      if (ctx[gatePassed]) return;
 
-      // A resolved platform config is authoritative, even without a project ID.
-      // Legacy and platform fallback retain the local development bypass.
-      if (authConfig ? !authConfig.enabled : isLocalDev()) return;
-
+      const { path, request, set } = ctx;
       const config = configPath
-        ? { path: configPath, method: ctx.request.method, sdkHandler: !!sdkHandler }
+        ? { path: configPath, method: request.method, sdkHandler: sdkConfigHandler in ctx }
         : undefined;
       if (isPublicPath(path, options.publicPaths, config)) return;
-      return tokenGate(path, token, set);
+
+      const prefix = getPrefix(path);
+      const normalized = path.slice(prefix.length);
+      if (normalized.startsWith('/docs') || normalized.startsWith('/api-spec')) {
+        // Returning a response stops Elysia before the protected handler runs.
+        return new Response(null, {
+          status: 302,
+          headers: { Location: `${prefix}/auth/login?return_to=${encodeURIComponent(path)}` },
+        });
+      }
+
+      set.status = 401;
+      return { error: 'Unauthorized' };
     });
 }

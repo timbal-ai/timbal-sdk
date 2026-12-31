@@ -37,7 +37,7 @@ export function getOrigin(request: Request): string {
  */
 export function getCallbackUrl(request: Request, path: string): string {
   const origin = getOrigin(request);
-  const prefix = path.startsWith('/api') ? '/api' : '';
+  const prefix = getPrefix(path);
   return `${origin}${prefix}/auth/callback`;
 }
 
@@ -45,7 +45,7 @@ export function getCallbackUrl(request: Request, path: string): string {
  * Extract the route prefix from a path ("/api" or "").
  */
 export function getPrefix(path: string): string {
-  return path.startsWith('/api') ? '/api' : '';
+  return path === '/api' || path.startsWith('/api/') ? '/api' : '';
 }
 
 /**

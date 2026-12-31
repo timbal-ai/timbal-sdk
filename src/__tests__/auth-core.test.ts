@@ -88,6 +88,11 @@ describe('isPublicPath', () => {
   test('a trailing slash explicitly opts into a subtree', () => {
     expect(isPublicPath('/api/channels/provider', ['/channels/'])).toBe(true);
     expect(isPublicPath('/channels', ['/channels/'])).toBe(false);
+    expect(isPublicPath('/channels/', ['/channels/'])).toBe(false);
+    expect(isPublicPath('/channels//', ['/channels/'])).toBe(false);
+    expect(isPublicPath('/api/channels/', ['/channels/'])).toBe(false);
+    expect(isPublicPath('/auth/')).toBe(false);
+    expect(isPublicPath('/__timbal/')).toBe(false);
     expect(isPublicPath('/channels-extra', ['/channels/'])).toBe(false);
   });
 

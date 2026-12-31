@@ -38,9 +38,14 @@ export function isPublicPath(
   }
   if (normalized === '/') return true;
 
-  const matches = (entry: string) =>
-    normalized === entry ||
-    (entry.length > 1 && entry.endsWith('/') && normalized.startsWith(entry));
+  const matches = (entry: string) => {
+    if (!entry.endsWith('/')) return normalized === entry;
+    // Elysia can route '/channels/' to the same handler as '/channels'.
+    // Require a nonempty child segment after the slash.
+    if (entry === '/' || !normalized.startsWith(entry)) return false;
+    const first = normalized[entry.length];
+    return first !== undefined && first !== '/';
+  };
   return DEFAULT_PUBLIC_PATHS.some(matches) || !!extraPublicPaths?.some(matches);
 }
 

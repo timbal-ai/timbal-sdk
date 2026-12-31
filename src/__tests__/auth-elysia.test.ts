@@ -101,6 +101,27 @@ describe('timbalAuth Elysia plugin', () => {
       expect(res.status).toBe(401);
     });
 
+    test.each(['legacy', 'platform'] as const)('%s gate ignores app-derived authConfig', async (authMode) => {
+      const handler = mock(() => 'private');
+      const app = new Elysia()
+        .use(timbalAuth({ authMode, authConfig: { enabled: true, providers: [] } }))
+        .derive(() => ({ authConfig: { provider: 'unrelated' } }))
+        .get('/private', handler);
+
+      const res = await app.handle(new Request('http://localhost/private'));
+      expect(res.status).toBe(401);
+      expect(handler).not.toHaveBeenCalled();
+    });
+
+    test('an app-derived token cannot replace SDK validation', async () => {
+      const app = new Elysia()
+        .use(timbalAuth({ authMode: 'legacy' }))
+        .derive(() => ({ token: 'unrelated' }))
+        .get('/private', () => 'private');
+      const res = await app.handle(new Request('http://localhost/private'));
+      expect(res.status).toBe(401);
+    });
+
     test('POST /auth/logout clears cookie and returns success', async () => {
       const app = new Elysia().use(timbalAuth());
       const res = await app.handle(new Request('http://localhost/auth/logout', { method: 'POST' }));
@@ -523,6 +544,42 @@ describe('timbalAuth Elysia plugin', () => {
       const res = await app.handle(new Request('http://localhost/settings', { method: 'PUT' }));
       expect(res.status).toBe(401);
       expect(handler).not.toHaveBeenCalled();
+    });
+
+    test('a public subtree cannot expose a config POST via its slash alias', async () => {
+      mockProjectFetch({ auth_enabled: true });
+      const handler = mock(() => 'private');
+      const app = new Elysia().group('/api', group =>
+        group
+          .use(timbalAuth({ authMode: 'platform', publicPaths: ['/config/'] }))
+          .post('/config', handler)
+      );
+
+      const res = await app.handle(new Request('http://localhost/api/config/', { method: 'POST' }));
+      expect(res.status).toBe(401);
+      expect(handler).not.toHaveBeenCalled();
+    });
+
+    test.each([
+      ['POST', '/docs/config', ''],
+      ['GET', '/api-spec', ''],
+      ['GET', '/api/docs', '/api'],
+    ])('%s %s redirects without executing the handler', async (method, path, prefix) => {
+      mockProjectFetch({ auth_enabled: true });
+      const handler = mock(() => 'private');
+      const app = new Elysia()
+        .use(timbalAuth({ authMode: 'platform', configRoute: '/docs/config' }))
+        .post('/docs/config', handler)
+        .get('/api-spec', handler)
+        .get('/api/docs', handler);
+
+      const res = await app.handle(new Request('http://localhost' + path, { method }));
+      expect(res.status).toBe(302);
+      expect(handler).not.toHaveBeenCalled();
+      expect(res.headers.get('Location')).toBe(
+        `${prefix}/auth/login?return_to=${encodeURIComponent(path)}`
+      );
+      expect(await res.text()).toBe('');
     });
 
     test('disabling the config endpoint leaves application routes gated', async () => {
@@ -1141,6 +1198,22 @@ describe('timbalAuth Elysia plugin', () => {
         .get('/webhook', () => 'ok');
       const res = await app.handle(new Request('http://localhost/webhook'));
       expect(res.status).toBe(200);
+    });
+
+    test('a public subtree allows descendants but protects both spellings of its base', async () => {
+      const handler = mock(() => 'private');
+      const app = new Elysia()
+        .use(timbalAuth({ authMode: 'legacy', publicPaths: ['/channels/'] }))
+        .get('/channels', handler)
+        .get('/channels/provider', () => 'public');
+
+      for (const path of ['/channels', '/channels/']) {
+        expect((await app.handle(new Request('http://localhost' + path))).status).toBe(401);
+      }
+      expect(handler).not.toHaveBeenCalled();
+      const res = await app.handle(new Request('http://localhost/channels/provider'));
+      expect(res.status).toBe(200);
+      expect(await res.text()).toBe('public');
     });
 
     test('non-public paths still require auth', async () => {

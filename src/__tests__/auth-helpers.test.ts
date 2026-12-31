@@ -17,6 +17,7 @@ describe('getPrefix', () => {
   });
 
   test('returns empty string for non-api paths', () => {
+    expect(getPrefix('/api-spec')).toBe('');
     expect(getPrefix('/auth/login')).toBe('');
     expect(getPrefix('/workforce')).toBe('');
     expect(getPrefix('/')).toBe('');
