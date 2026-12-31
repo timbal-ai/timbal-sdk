@@ -78,6 +78,19 @@ describe('isPublicPath', () => {
     expect(isPublicPath('/api/webhook', ['/webhook'])).toBe(true);
   });
 
+  test('plain entries match exactly, and root and empty entries cannot open the app', () => {
+    expect(isPublicPath('/webhooks', ['/webhook'])).toBe(false);
+    expect(isPublicPath('/api/webhook/item', ['/webhook'])).toBe(false);
+    expect(isPublicPath('/private', ['/', ''])).toBe(false);
+    expect(isPublicPath('/healthcheck/details')).toBe(false);
+  });
+
+  test('a trailing slash explicitly opts into a subtree', () => {
+    expect(isPublicPath('/api/channels/provider', ['/channels/'])).toBe(true);
+    expect(isPublicPath('/channels', ['/channels/'])).toBe(false);
+    expect(isPublicPath('/channels-extra', ['/channels/'])).toBe(false);
+  });
+
   test('custom public paths do not override defaults', () => {
     expect(isPublicPath('/auth/login', ['/webhook'])).toBe(true);
     expect(isPublicPath('/healthcheck', ['/webhook'])).toBe(true);

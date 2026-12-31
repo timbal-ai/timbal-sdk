@@ -88,19 +88,12 @@ export function timbalAuth(options: TimbalAuthOptions = {}): any {
   // `/config` is platform-mode only and opt-out via `configRoute: false`.
   const mountConfig = resolveAuthMode(options) === 'platform' && options.configRoute !== false;
 
-  // Make `/config` public so the ingress gate never blocks it. Done here (not in
-  // the shared default list) so legacy apps are completely unaffected.
-  const effectiveOptions: TimbalAuthOptions = mountConfig
-    ? {
-        ...options,
-        publicPaths: [...(options.publicPaths ?? []), resolveConfigPath(options)],
-      }
-    : options;
+  const configPath = mountConfig ? resolveConfigPath(options) : undefined;
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   let app: any = new Elysia({ name: 'timbal-auth' })
-    .use(createAuthMiddleware(timbal, effectiveOptions))
-    .use(createAuthRoutes(timbal, effectiveOptions));
+    .use(createAuthMiddleware(timbal, options, configPath))
+    .use(createAuthRoutes(timbal, options));
 
   if (mountConfig) {
     app = app.use(createConfigRoute(timbal, options));

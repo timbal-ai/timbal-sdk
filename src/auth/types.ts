@@ -85,7 +85,11 @@ export interface TimbalAuthOptions {
   /** Where to redirect after successful login. Default: "/" */
   afterLoginRedirect?: string;
 
-  /** Additional paths that skip authentication (merged with defaults). */
+  /**
+   * Extra public paths, matched after stripping the request's optional /api prefix.
+   * Plain entries match exactly. A trailing slash opts into a subtree, e.g.
+   * '/channels/'. Use a separate entry for the base path if needed.
+   */
   publicPaths?: string[];
 
   // ── New (additive, all optional). Inert until platform mode ships. ──
@@ -114,7 +118,7 @@ export interface TimbalAuthOptions {
   authConfigCacheTtlMs?: number;
 
   /**
-   * Mount `GET /config` (public `PublicAppConfig`).
+   * Mount the public configuration endpoint. Only GET on the exact path is exempt.
    * - `true` → mount at `/config`
    * - `string` → mount at the given path
    * - `false` → do not mount

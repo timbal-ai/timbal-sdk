@@ -8,6 +8,7 @@ import {
 } from '../auth/core';
 import { resolveAuthConfig, resolveAuthMode } from '../auth/config';
 import { getPrefix } from '../auth/helpers';
+import { sdkConfigHandler } from './config-route';
 
 const COOKIE_NAME = 'timbal_project_access_token';
 /** Not set by this SDK (refresh tokens live in localStorage). Cleared anyway if a host set it. */
@@ -73,8 +74,12 @@ function tokenGate(
   return { error: 'Unauthorized' };
 }
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-export function createAuthMiddleware(timbal: Timbal, options: TimbalAuthOptions = {}): any {
+export function createAuthMiddleware(
+  timbal: Timbal,
+  options: TimbalAuthOptions = {},
+  configPath?: string,
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+): any {
   const mode = resolveAuthMode(options);
 
   return new Elysia({ name: 'timbal-auth-middleware' })
@@ -122,7 +127,8 @@ export function createAuthMiddleware(timbal: Timbal, options: TimbalAuthOptions 
       };
     })
     .onBeforeHandle({ as: 'global' }, (ctx) => {
-      const { path, token, set, authConfig } = ctx as unknown as {
+      const { path, token, set, authConfig, [sdkConfigHandler]: sdkHandler } = ctx as unknown as {
+        [sdkConfigHandler]?: boolean;
         path: string;
         token: string | null;
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -130,21 +136,14 @@ export function createAuthMiddleware(timbal: Timbal, options: TimbalAuthOptions 
         authConfig: ProjectAuthConfig | null;
       };
 
-      // LEGACY (or platform fallback when config is unavailable): exact
-      // historical behavior, including the isLocalDev() bypass.
-      if (mode !== 'platform' || authConfig === null) {
-        if (isLocalDev()) return;
-        if (isPublicPath(path, options.publicPaths)) return;
-        return tokenGate(path, token, set);
-      }
+      // A resolved platform config is authoritative, even without a project ID.
+      // Legacy and platform fallback retain the local development bypass.
+      if (authConfig ? !authConfig.enabled : isLocalDev()) return;
 
-      // PLATFORM. No isLocalDev() bypass — the platform config is authoritative.
-      if (isPublicPath(path, options.publicPaths)) return;
-
-      // OPEN: no ingress gate.
-      if (!authConfig.enabled) return;
-
-      // AUTHENTICATED: require a user token.
+      const config = configPath
+        ? { path: configPath, method: ctx.request.method, sdkHandler: !!sdkHandler }
+        : undefined;
+      if (isPublicPath(path, options.publicPaths, config)) return;
       return tokenGate(path, token, set);
     });
 }

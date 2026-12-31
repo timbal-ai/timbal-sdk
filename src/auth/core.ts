@@ -22,6 +22,7 @@ export function isLocalDev(): boolean {
 export function isPublicPath(
   path: string,
   extraPublicPaths?: string[],
+  config?: { path: string; method: string; sdkHandler: boolean },
 ): boolean {
   // Normalize: strip /api prefix for matching
   const normalized = path.startsWith('/api/')
@@ -30,10 +31,17 @@ export function isPublicPath(
       ? '/'
       : path;
 
+  // The SDK mounts one GET handler. A redundant publicPaths entry must
+  // never turn that handler's exemption into a method-independent one.
+  if (config && (normalized === config.path || path === config.path)) {
+    return config.sdkHandler && config.method === 'GET';
+  }
   if (normalized === '/') return true;
 
-  const allPaths = [...DEFAULT_PUBLIC_PATHS, ...(extraPublicPaths ?? [])];
-  return allPaths.some((p) => normalized.startsWith(p));
+  const matches = (entry: string) =>
+    normalized === entry ||
+    (entry.length > 1 && entry.endsWith('/') && normalized.startsWith(entry));
+  return DEFAULT_PUBLIC_PATHS.some(matches) || !!extraPublicPaths?.some(matches);
 }
 
 export interface ResolvedAuth {

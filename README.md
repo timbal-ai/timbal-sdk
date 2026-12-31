@@ -839,10 +839,14 @@ Always public, no configuration needed: `/`, anything under `/auth/`, `/healthch
 ```typescript
 app.use(timbalAuth({
   afterLoginRedirect: "/",   // where to go after login (default: "/")
-  publicPaths: ["/webhook"], // extra path prefixes that skip auth
+  publicPaths: ["/webhook"], // exact path, all methods
   loginPage: "./login.html", // custom login page, or false (see below)
 }));
 ```
+
+**Migration for public paths.** Plain entries now match exactly. If you previously relied on prefix matching, list each public endpoint explicitly. A trailing slash such as `/channels/` opts into a whole subtree. Include `/channels` separately if the base path should also be public. The root entry `/` matches only the root.
+
+Only the SDK's own `GET` handler receives the configuration exemption, even if you also list the mounted path in `publicPaths`. In authenticated apps, replacement handlers, other methods and child routes require a user token by default. To serve your own public configuration, disable the built-in handler with `configRoute: false` and explicitly list the intended public path. Keep authorization checks in application handlers that use server credentials.
 
 Platform-mode options (`authMode`, `authConfig`, `authConfigCacheTtlMs`, `configRoute`) and the infrastructure toggles (`configRefresh`, `cron`) are covered in their own sections below.
 

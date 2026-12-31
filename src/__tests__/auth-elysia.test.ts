@@ -462,6 +462,85 @@ describe('timbalAuth Elysia plugin', () => {
       expect(res.status).toBe(200);
     });
 
+    test('the mounted config exception is limited to GET, including with redundant publicPaths', async () => {
+      mockProjectFetch({ auth_enabled: true });
+      const handler = mock(() => 'app handler');
+      const app = new Elysia().group('/api', group =>
+        group
+          .use(timbalAuth({ authMode: 'platform', publicPaths: ['/config', '/api/config'] }))
+          .post('/config', handler)
+          .get('/config/items', handler)
+          .patch('/config/items/:id', handler)
+          .get('/configuration', handler)
+      );
+
+      expect((await app.handle(new Request('http://localhost/api/config?lang=en'))).status).toBe(200);
+      for (const [method, path] of [
+        ['POST', '/config'],
+        ['GET', '/config/items'],
+        ['PATCH', '/config/items/1'],
+        ['GET', '/configuration'],
+      ] as const) {
+        const response = await app.handle(new Request('http://localhost/api' + path, { method }));
+        expect(response.status).toBe(401);
+      }
+      expect(handler).not.toHaveBeenCalled();
+    });
+
+    test('a separate app GET at the prefixed path does not inherit the SDK exemption', async () => {
+      mockProjectFetch({ auth_enabled: true });
+      const handler = mock(() => 'app handler');
+      const app = new Elysia()
+        .use(timbalAuth({ authMode: 'platform', publicPaths: ['/config'] }))
+        .get('/api/config', handler);
+      expect((await app.handle(new Request('http://localhost/config'))).status).toBe(200);
+      expect((await app.handle(new Request('http://localhost/api/config'))).status).toBe(401);
+      expect(handler).not.toHaveBeenCalled();
+    });
+
+    test('an app replacement for the config handler requires a token', async () => {
+      mockProjectFetch({ auth_enabled: true });
+      const handler = mock(() => 'app handler');
+      const app = new Elysia()
+        .use(timbalAuth({ authMode: 'platform' }))
+        .get('/config', handler);
+      expect((await app.handle(new Request('http://localhost/config'))).status).toBe(401);
+      expect(handler).not.toHaveBeenCalled();
+    });
+
+    test('a custom config endpoint protects siblings, descendants and other methods', async () => {
+      mockProjectFetch({ auth_enabled: true });
+      const handler = mock(() => 'app handler');
+      const app = new Elysia()
+        .use(timbalAuth({ authMode: 'platform', configRoute: '/settings' }))
+        .put('/settings', handler)
+        .get('/settings/profile', handler)
+        .get('/settings-extra', handler);
+
+      for (const path of ['/settings/profile', '/settings-extra']) {
+        expect((await app.handle(new Request('http://localhost' + path))).status).toBe(401);
+      }
+      const res = await app.handle(new Request('http://localhost/settings', { method: 'PUT' }));
+      expect(res.status).toBe(401);
+      expect(handler).not.toHaveBeenCalled();
+    });
+
+    test('disabling the config endpoint leaves application routes gated', async () => {
+      mockProjectFetch({ auth_enabled: true });
+      const app = new Elysia()
+        .use(timbalAuth({ authMode: 'platform', configRoute: false }))
+        .get('/config', () => 'app handler');
+      expect((await app.handle(new Request('http://localhost/config'))).status).toBe(401);
+    });
+
+    test('a config lookup failure does not expose a child route', async () => {
+      global.fetch = mock(() => Promise.reject(new Error('offline'))) as unknown as typeof fetch;
+      const app = new Elysia()
+        .use(timbalAuth({ authMode: 'platform' }))
+        .get('/config/items', () => 'app handler');
+      expect((await app.handle(new Request('http://localhost/config/items'))).status).toBe(401);
+    });
+
     test('configRoute: false does not mount /config', async () => {
       const app = new Elysia().use(timbalAuth({ authMode: 'platform', configRoute: false }));
       // Route absent → 404 (the global gate only runs for matched routes, so an
@@ -619,7 +698,7 @@ describe('timbalAuth Elysia plugin', () => {
       expect(res.status).toBe(401);
     });
 
-    test('authenticated project: valid token → 200, user-scoped', async () => {
+    test.each(['/api/workforce', '/api/config/items'])('authenticated project: valid token scopes %s to the user', async (path) => {
       global.fetch = mock(() =>
         Promise.resolve({
           ok: true,
@@ -635,12 +714,12 @@ describe('timbalAuth Elysia plugin', () => {
       let capturedToken: unknown = 'unset';
       const app = new Elysia()
         .use(timbalAuth({ authMode: 'platform', authConfig: { ...authCfg } }))
-        .get('/api/workforce', ({ token }) => {
+        .get(path, ({ token }) => {
           capturedToken = token;
           return 'ok';
         });
       const res = await app.handle(
-        new Request('http://localhost/api/workforce', {
+        new Request('http://localhost' + path, {
           headers: { Authorization: 'Bearer test-token' },
         })
       );

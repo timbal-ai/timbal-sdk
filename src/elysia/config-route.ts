@@ -3,6 +3,10 @@ import type { Timbal } from '../lib/timbal';
 import type { TimbalAuthOptions } from '../auth/types';
 import { resolvePublicAppConfig } from '../auth/config';
 
+// Only the SDK's own route sets this on the per-request Elysia context.
+// An application handler mounted at the same path must pass the normal gate.
+export const sdkConfigHandler = Symbol('timbal-config-handler');
+
 /** Path the public config is served at. `configRoute` string overrides `/config`. */
 export function resolveConfigPath(options: TimbalAuthOptions = {}): string {
   return typeof options.configRoute === 'string' ? options.configRoute : '/config';
@@ -36,6 +40,11 @@ export function createConfigRoute(timbal: Timbal, options: TimbalAuthOptions = {
         return { error: 'config_unavailable' };
       }
     },
-    { detail: { hide: true } },
+    {
+      detail: { hide: true },
+      transform(ctx) {
+        Object.assign(ctx, { [sdkConfigHandler]: true });
+      },
+    },
   );
 }
