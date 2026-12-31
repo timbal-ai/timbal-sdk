@@ -10,9 +10,9 @@ import { resolveAuthConfig, resolveAuthMode } from '../auth/config';
 import { getPrefix } from '../auth/helpers';
 import { sdkConfigHandler } from './config-route';
 
-// Later application derives can replace the public `authConfig` and `token` fields.
-// Keep the SDK's decision on the request under a private key.
-const gatePassed = Symbol('timbal-gate-passed');
+// Capture the original route before application derives can replace context
+// fields. A null value means the request already passed the token gate.
+const pendingGate = Symbol('timbal-pending-gate');
 
 const COOKIE_NAME = 'timbal_project_access_token';
 /** Not set by this SDK (refresh tokens live in localStorage). Cleared anyway if a host set it. */
@@ -57,7 +57,7 @@ export function createAuthMiddleware(
   const mode = resolveAuthMode(options);
 
   return new Elysia({ name: 'timbal-auth-middleware' })
-    .derive({ as: 'global' }, async ({ cookie, request }) => {
+    .derive({ as: 'global' }, async ({ cookie, request, path, route }) => {
       const cookieValue = cookie[COOKIE_NAME]?.value as string | undefined;
 
       // PLATFORM — resolve auth config first. Any failure (config unreachable,
@@ -75,7 +75,7 @@ export function createAuthMiddleware(
       // always run as the service identity (prevents accidental hybrid scoping).
       if (authConfig && !authConfig.enabled) {
         return {
-          [gatePassed]: true,
+          [pendingGate]: null,
           token: null,
           timbal,
           session: null,
@@ -94,7 +94,7 @@ export function createAuthMiddleware(
       });
       const scopedTimbal = auth ? timbal.as(auth.token) : timbal;
       return {
-        [gatePassed]: !!auth?.token || (!enforce && isLocalDev()),
+        [pendingGate]: auth?.token || (!enforce && isLocalDev()) ? null : { path, route },
         token: auth?.token ?? null,
         timbal: scopedTimbal,
         session: auth?.session ?? null,
@@ -103,13 +103,15 @@ export function createAuthMiddleware(
       };
     })
     .onBeforeHandle({ as: 'global' }, (ctx) => {
-      if (ctx[gatePassed]) return;
+      const gate = ctx[pendingGate];
+      if (gate === null) return;
 
-      const { path, request, set } = ctx;
+      const { path, route } = gate ?? ctx;
+      const { request, set } = ctx;
       const config = configPath
         ? { path: configPath, method: request.method, sdkHandler: sdkConfigHandler in ctx }
         : undefined;
-      if (isPublicPath(path, options.publicPaths, config)) return;
+      if (isPublicPath(path, options.publicPaths, config, route)) return;
 
       const prefix = getPrefix(path);
       const normalized = path.slice(prefix.length);

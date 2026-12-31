@@ -844,7 +844,9 @@ app.use(timbalAuth({
 }));
 ```
 
-**Migration for public paths.** Plain entries now match exactly. If you previously relied on prefix matching, list each public endpoint explicitly. A trailing slash such as `/channels/` makes descendants like `/channels/provider` public. Both `/channels` and `/channels/` stay protected. List `/channels` separately to make the exact base path public too. The root entry `/` matches only the root.
+**Migration for public paths.** Plain entries match individual endpoints. If Elysia routes `/webhook/` to the registered `/webhook` handler, listing `/webhook` covers both URLs. A separately registered `/webhook/` handler stays protected. The same rule applies to `/healthcheck` and the SDK's `GET /config`.
+
+If you previously relied on prefix matching, list each public endpoint explicitly. A trailing slash **in the list** such as `/channels/` makes descendants like `/channels/provider` public. Both `/channels` and `/channels/` stay protected unless you also list the base path. The root entry `/` matches only the root.
 
 Only the SDK's own `GET` handler receives the configuration exemption, even if you also list the mounted path in `publicPaths`. In authenticated apps, replacement handlers, other methods and child routes require a user token by default. To serve your own public configuration, disable the built-in handler with `configRoute: false` and explicitly list the intended public path. Keep authorization checks in application handlers that use server credentials.
 

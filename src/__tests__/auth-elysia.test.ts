@@ -408,10 +408,10 @@ describe('timbalAuth Elysia plugin', () => {
       else delete process.env.TIMBAL_API_KEY;
     });
 
-    test('GET /config is public (no token) and returns PublicAppConfig', async () => {
+    test.each(['/config', '/config/'])('GET %s is public and returns PublicAppConfig', async path => {
       mockProjectFetch({ auth_enabled: true, auth_providers: ['google', 'email'] });
       const app = new Elysia().use(timbalAuth({ authMode: 'platform' }));
-      const res = await app.handle(new Request('http://localhost/config'));
+      const res = await app.handle(new Request('http://localhost' + path));
       expect(res.status).toBe(200);
       const body = await res.json();
       expect(body).toEqual({
@@ -483,6 +483,26 @@ describe('timbalAuth Elysia plugin', () => {
       expect(res.status).toBe(200);
     });
 
+    test.each([
+      ['/settings', '/api/settings/'],
+      ['/settings/', '/api/settings'],
+    ])('custom config %s allows only the SDK GET at %s', async (configRoute, alias) => {
+      mockProjectFetch({ auth_enabled: true });
+      const handler = mock(() => 'private');
+      const app = new Elysia().group('/api', group =>
+        group
+          .use(timbalAuth({ authMode: 'platform', configRoute, publicPaths: ['/settings'] }))
+          .post(configRoute, handler)
+      );
+
+      const url = 'http://localhost' + alias + '?lang=en';
+      const res = await app.handle(new Request(url));
+      expect(res.status).toBe(200);
+      expect((await res.json()).auth.required).toBe(true);
+      expect((await app.handle(new Request(url, { method: 'POST' }))).status).toBe(401);
+      expect(handler).not.toHaveBeenCalled();
+    });
+
     test('the mounted config exception is limited to GET, including with redundant publicPaths', async () => {
       mockProjectFetch({ auth_enabled: true });
       const handler = mock(() => 'app handler');
@@ -526,6 +546,27 @@ describe('timbalAuth Elysia plugin', () => {
         .use(timbalAuth({ authMode: 'platform' }))
         .get('/config', handler);
       expect((await app.handle(new Request('http://localhost/config'))).status).toBe(401);
+      expect((await app.handle(new Request('http://localhost/config/'))).status).toBe(401);
+      expect(handler).not.toHaveBeenCalled();
+    });
+
+    test('strict routing keeps separately registered slash handlers private', async () => {
+      mockProjectFetch({ auth_enabled: true });
+      const handler = mock(() => 'private');
+      const app = new Elysia({ strictPath: true })
+        .use(timbalAuth({ authMode: 'platform', publicPaths: ['/config', '/webhook'] }))
+        .get('/healthcheck', () => 'ok')
+        .post('/webhook', () => 'ok')
+        .get('/config/', handler)
+        .get('/healthcheck/', handler)
+        .post('/webhook/', handler);
+
+      for (const path of ['/config', '/healthcheck', '/webhook']) {
+        const method = path === '/webhook' ? 'POST' : 'GET';
+        const url = 'http://localhost' + path;
+        expect((await app.handle(new Request(url, { method }))).status).toBe(200);
+        expect((await app.handle(new Request(url + '/', { method }))).status).toBe(401);
+      }
       expect(handler).not.toHaveBeenCalled();
     });
 
@@ -1198,6 +1239,41 @@ describe('timbalAuth Elysia plugin', () => {
         .get('/webhook', () => 'ok');
       const res = await app.handle(new Request('http://localhost/webhook'));
       expect(res.status).toBe(200);
+    });
+
+    test.each(['', '/api'])('public routes accept their slash aliases under "%s"', async prefix => {
+      const app = new Elysia()
+        .use(timbalAuth({ authMode: 'legacy', publicPaths: ['/webhook'] }))
+        .get(prefix + '/healthcheck', () => 'healthy')
+        .post(prefix + '/webhook', () => 'received')
+        .post(prefix + '/webhook/private', () => 'private');
+
+      const base = 'http://localhost' + prefix;
+      const health = await app.handle(new Request(base + '/healthcheck/'));
+      expect(health.status).toBe(200);
+      expect(await health.text()).toBe('healthy');
+      const webhook = await app.handle(new Request(base + '/webhook/?id=1', { method: 'POST' }));
+      expect(webhook.status).toBe(200);
+      expect(await webhook.text()).toBe('received');
+      const child = await app.handle(new Request(base + '/webhook/private/', { method: 'POST' }));
+      expect(child.status).toBe(401);
+    });
+
+    test('an exact public URL still works when the registered route ends in a slash', async () => {
+      const app = new Elysia()
+        .use(timbalAuth({ authMode: 'legacy', publicPaths: ['/webhook'] }))
+        .post('/webhook/', () => 'received');
+      const res = await app.handle(new Request('http://localhost/webhook', { method: 'POST' }));
+      expect(res.status).toBe(200);
+      expect(await res.text()).toBe('received');
+    });
+
+    test('an exact entry cannot expose other URLs handled by a parameterized route', async () => {
+      const app = new Elysia()
+        .use(timbalAuth({ authMode: 'legacy', publicPaths: ['/items/one'] }))
+        .get('/items/:id', () => 'item');
+      expect((await app.handle(new Request('http://localhost/items/one'))).status).toBe(200);
+      expect((await app.handle(new Request('http://localhost/items/two/'))).status).toBe(401);
     });
 
     test('a public subtree allows descendants but protects both spellings of its base', async () => {

@@ -87,8 +87,9 @@ export interface TimbalAuthOptions {
 
   /**
    * Extra public paths, matched after stripping the request's optional /api prefix.
-   * Plain entries match exactly. A trailing slash opts into a subtree, e.g.
-   * '/channels/'. Use a separate entry for the base path if needed.
+   * Plain entries also cover a trailing-slash alias of the same Elysia route.
+   * A trailing slash in an entry, e.g. '/channels/', opts into descendants
+   * only. List the base path separately if needed.
    */
   publicPaths?: string[];
 
@@ -118,7 +119,8 @@ export interface TimbalAuthOptions {
   authConfigCacheTtlMs?: number;
 
   /**
-   * Mount the public configuration endpoint. Only GET on the exact path is exempt.
+   * Mount the public configuration endpoint. Only the SDK's GET handler
+   * is exempt, including when Elysia matches its trailing-slash alias.
    * - `true` → mount at `/config`
    * - `string` → mount at the given path
    * - `false` → do not mount

@@ -23,6 +23,7 @@ export function isPublicPath(
   path: string,
   extraPublicPaths?: string[],
   config?: { path: string; method: string; sdkHandler: boolean },
+  route?: string,
 ): boolean {
   // Normalize: strip /api prefix for matching
   const normalized = path.startsWith('/api/')
@@ -31,15 +32,23 @@ export function isPublicPath(
       ? '/'
       : path;
 
-  // The SDK mounts one GET handler. A redundant publicPaths entry must
-  // never turn that handler's exemption into a method-independent one.
-  if (config && (normalized === config.path || path === config.path)) {
-    return config.sdkHandler && config.method === 'GET';
+  // Only trust an alias when the registered route differs by one final slash.
+  // A separately registered slash handler must pass its own path check.
+  const slashAlias = route !== undefined && path === route + '/';
+  if (config) {
+    const configRoute = route === config.path || route === '/api' + config.path;
+    const configAlias = configRoute && (slashAlias || route === path + '/');
+    // Reserve both spellings for the SDK GET, even with redundant publicPaths.
+    if (normalized === config.path || path === config.path || configAlias) {
+      return config.sdkHandler && config.method === 'GET';
+    }
   }
   if (normalized === '/') return true;
 
   const matches = (entry: string) => {
-    if (!entry.endsWith('/')) return normalized === entry;
+    if (!entry.endsWith('/')) {
+      return normalized === entry || (slashAlias && normalized === entry + '/');
+    }
     // Elysia can route '/channels/' to the same handler as '/channels'.
     // Require a nonempty child segment after the slash.
     if (entry === '/' || !normalized.startsWith(entry)) return false;
