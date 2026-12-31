@@ -539,6 +539,18 @@ describe('timbalAuth Elysia plugin', () => {
       expect(handler).not.toHaveBeenCalled();
     });
 
+    test('a parameterized handler cannot inherit a public config alias', async () => {
+      mockProjectFetch({ auth_enabled: true });
+      const handler = mock(() => 'private');
+      const app = new Elysia()
+        .use(timbalAuth({ authMode: 'platform', publicPaths: ['/config'] }))
+        .post('/api/:id', handler);
+
+      const res = await app.handle(new Request('http://localhost/api/config/', { method: 'POST' }));
+      expect(res.status).toBe(401);
+      expect(handler).not.toHaveBeenCalled();
+    });
+
     test('an app replacement for the config handler requires a token', async () => {
       mockProjectFetch({ auth_enabled: true });
       const handler = mock(() => 'app handler');
@@ -1268,12 +1280,47 @@ describe('timbalAuth Elysia plugin', () => {
       expect(await res.text()).toBe('received');
     });
 
-    test('an exact entry cannot expose other URLs handled by a parameterized route', async () => {
+    test.each([
+      ['/items/:id', '/items/', '/items/one'],
+      ['/api/items/:id', '/api/items/', '/items/one'],
+      ['/items/item-:id', '/items/item-', '/items/item-one'],
+    ])('only the listed item and its alias are public on %s', async (route, prefix, entry) => {
+      const app = new Elysia()
+        .use(timbalAuth({ authMode: 'legacy', publicPaths: [entry] }))
+        .get(route, ({ params }) => params.id);
+
+      const base = 'http://localhost' + prefix;
+      for (const suffix of ['one', 'one/?lang=en']) {
+        const res = await app.handle(new Request(base + suffix));
+        expect(res.status).toBe(200);
+        expect(await res.text()).toBe('one');
+      }
+      for (const suffix of ['two', 'two/']) {
+        expect((await app.handle(new Request(base + suffix))).status).toBe(401);
+      }
+    });
+
+    test('a separately registered parameterized slash route stays private', async () => {
+      const handler = mock(() => 'private');
+      const app = new Elysia({ strictPath: true })
+        .use(timbalAuth({ authMode: 'legacy', publicPaths: ['/items/one'] }))
+        .get('/items/:id', () => 'public')
+        .get('/items/:id/', handler);
+
+      expect((await app.handle(new Request('http://localhost/items/one'))).status).toBe(200);
+      expect((await app.handle(new Request('http://localhost/items/one/'))).status).toBe(401);
+      expect(handler).not.toHaveBeenCalled();
+    });
+
+    test.each(['/items/*', '/:category/*'])('protects the slash variant of %s', async route => {
+      const handler = mock(() => 'item');
       const app = new Elysia()
         .use(timbalAuth({ authMode: 'legacy', publicPaths: ['/items/one'] }))
-        .get('/items/:id', () => 'item');
+        .get(route, handler);
+
       expect((await app.handle(new Request('http://localhost/items/one'))).status).toBe(200);
-      expect((await app.handle(new Request('http://localhost/items/two/'))).status).toBe(401);
+      expect((await app.handle(new Request('http://localhost/items/one/'))).status).toBe(401);
+      expect(handler).toHaveBeenCalledTimes(1);
     });
 
     test('a public subtree allows descendants but protects both spellings of its base', async () => {

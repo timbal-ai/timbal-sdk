@@ -87,7 +87,8 @@ export interface TimbalAuthOptions {
 
   /**
    * Extra public paths, matched after stripping the request's optional /api prefix.
-   * Plain entries also cover a trailing-slash alias of the same Elysia route.
+   * Plain entries cover a trailing-slash alias of the same static or named
+   * parameter route. Wildcard captures must match the listed URL exactly.
    * A trailing slash in an entry, e.g. '/channels/', opts into descendants
    * only. List the base path separately if needed.
    */

@@ -32,23 +32,31 @@ export function isPublicPath(
       ? '/'
       : path;
 
-  // Only trust an alias when the registered route differs by one final slash.
-  // A separately registered slash handler must pass its own path check.
-  const slashAlias = route !== undefined && path === route + '/';
+  // Elysia reports the matched template for named parameters. A final slash
+  // is an alias there, but is part of a wildcard capture or an explicit '/' route.
+  const slashAlias =
+    route !== undefined &&
+    path.endsWith('/') &&
+    !route.endsWith('/') &&
+    !route.includes('*') &&
+    (path === route + '/' || route.includes(':'));
+
+  // Always compare concrete URLs, never the parameter template.
+  const matchesExact = (url: string, entry: string) =>
+    url === entry || (slashAlias && url === entry + '/');
+
   if (config) {
     const configRoute = route === config.path || route === '/api' + config.path;
-    const configAlias = configRoute && (slashAlias || route === path + '/');
+    const reverseAlias = configRoute && route === path + '/';
     // Reserve both spellings for the SDK GET, even with redundant publicPaths.
-    if (normalized === config.path || path === config.path || configAlias) {
+    if (matchesExact(normalized, config.path) || matchesExact(path, config.path) || reverseAlias) {
       return config.sdkHandler && config.method === 'GET';
     }
   }
   if (normalized === '/') return true;
 
   const matches = (entry: string) => {
-    if (!entry.endsWith('/')) {
-      return normalized === entry || (slashAlias && normalized === entry + '/');
-    }
+    if (!entry.endsWith('/')) return matchesExact(normalized, entry);
     // Elysia can route '/channels/' to the same handler as '/channels'.
     // Require a nonempty child segment after the slash.
     if (entry === '/' || !normalized.startsWith(entry)) return false;
