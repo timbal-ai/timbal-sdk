@@ -53,7 +53,7 @@ function tokenGate(
   token: string | null,
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   set: any,
-): { error: string } | undefined {
+): { error: string } | Response | undefined {
   if (token) return;
 
   const normalized = path.startsWith('/api/') ? path.slice(4) : path;
@@ -61,11 +61,11 @@ function tokenGate(
   // Browser navigations to pages — redirect to login
   if (normalized.startsWith('/docs') || normalized.startsWith('/api-spec')) {
     const prefix = getPrefix(path);
-    set.status = 302;
-    set.headers = {
-      Location: `${prefix}/auth/login?return_to=${encodeURIComponent(path)}`,
-    };
-    return;
+    // Returning undefined would let Elysia execute the protected handler.
+    return new Response(null, {
+      status: 302,
+      headers: { Location: `${prefix}/auth/login?return_to=${encodeURIComponent(path)}` },
+    });
   }
 
   // API calls — return 401

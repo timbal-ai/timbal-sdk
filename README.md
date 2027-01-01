@@ -832,6 +832,18 @@ All other routes are protected automatically. The middleware injects `token`, `t
 app.get("/me", ({ session, project }) => ({ session, project }));
 ```
 
+**Project service credentials cannot sign in to an app.** `timbalAuth()` rejects
+project keys and tokens resolving to a service identity for protected routes,
+session cookies, and `/auth/set-token`. Refresh checks the returned access
+token with `/me` before setting a cookie. A valid user cookie can still
+authenticate a request with a rejected bearer.
+
+If an integration sends `TIMBAL_PROJECT_SECRET` to a protected application
+route, migrate it to a dedicated machine endpoint with independent, narrowly
+scoped authentication before upgrading. Keep the route protected until that
+check is in place. Server-side SDK calls and the SDK's own `/__timbal/`
+credential checks continue to work.
+
 Always public, no configuration needed: `/`, anything under `/auth/`, `/healthcheck`, and anything under `/__timbal/` (an optional `/api` prefix is stripped before matching). Everything else needs a user token unless listed in `publicPaths`.
 
 ### Options
