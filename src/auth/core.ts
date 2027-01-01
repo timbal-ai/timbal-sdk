@@ -1,4 +1,3 @@
-import { takeCallback, markAuthenticatedCallback } from './callback';
 import type { Timbal } from '../lib/timbal';
 import type { Session, Project } from '../types';
 
@@ -120,18 +119,6 @@ export async function resolveTokenFromRequest(
   if (authHeader?.startsWith('Bearer ')) {
     const token = authHeader.slice(7);
     try {
-      if (projectId && takeCallback(request, token)) {
-        // A signed callback still needs a current, platform-verified credential.
-        const { session, project } = await timbal.as(token).getSession({ projectId });
-        const cap = 'credential_scope' in session ? session.credential_scope : null;
-        if (project.id !== projectId || session.user_email !== `svc+proj-${projectId}@service.timbal.internal` ||
-            ('principal_kind' in session && session.principal_kind !== 'service') ||
-            !cap || typeof cap !== 'object' || !('scope' in cap) || cap.scope !== `projects:${projectId}`) {
-          throw new Error('Invalid callback identity');
-        }
-        markAuthenticatedCallback(request, token);
-        return { token, session, project };
-      }
       return await resolveInteractiveSession(timbal, token, projectId);
     } catch (err) {
       console.warn(

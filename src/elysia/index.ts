@@ -8,7 +8,7 @@ import { timbalCron } from './cron';
 import { resolveAuthMode } from '../auth/config';
 import type { TimbalAuthOptions } from '../auth/types';
 
-export { fetchProjectApi } from '../auth/callback';
+export { callLocalApi } from './local-api';
 
 export type {
   TimbalAuthOptions,

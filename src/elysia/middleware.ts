@@ -7,7 +7,7 @@ import {
   isLocalDev,
 } from '../auth/core';
 import { resolveAuthConfig, resolveAuthMode } from '../auth/config';
-import { verifyCallback } from '../auth/callback';
+import { resolveLocalApi } from './local-api';
 import { getPrefix } from '../auth/helpers';
 
 const COOKIE_NAME = 'timbal_project_access_token';
@@ -79,7 +79,6 @@ export function createAuthMiddleware(timbal: Timbal, options: TimbalAuthOptions 
   const mode = resolveAuthMode(options);
 
   return new Elysia({ name: 'timbal-auth-middleware' })
-    .onRequest(async ({ request }) => { await verifyCallback(request); })
     .derive({ as: 'global' }, async ({ cookie, request }) => {
       const cookieValue = cookie[COOKIE_NAME]?.value as string | undefined;
 
@@ -111,9 +110,10 @@ export function createAuthMiddleware(timbal: Timbal, options: TimbalAuthOptions 
       // config is authoritative, so we must validate even without
       // TIMBAL_PROJECT_ID — bypass the legacy isLocalDev() short-circuit.
       const enforce = mode === 'platform' && !!authConfig && authConfig.enabled;
-      const auth = await resolveTokenFromRequest(timbal, request, cookieValue, {
-        skipLocalDevBypass: enforce,
-      });
+      const auth = await (
+        resolveLocalApi(timbal, request, options.publicPaths) ??
+        resolveTokenFromRequest(timbal, request, cookieValue, { skipLocalDevBypass: enforce })
+      );
       const scopedTimbal = auth ? timbal.as(auth.token) : timbal;
       return {
         token: auth?.token ?? null,
