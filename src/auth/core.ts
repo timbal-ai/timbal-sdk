@@ -54,20 +54,43 @@ export interface ResolveTokenOptions {
   skipLocalDevBypass?: boolean;
 }
 
-/** Validate a single token, scoping to the project when one is available. */
-async function validateToken(
+/** Project credentials belong to server clients and machine-only routes. */
+export function isProjectCredential(token: string): boolean {
+  return /^t\d+_proj_/.test(token.trim()) || token.trim() === process.env.TIMBAL_PROJECT_SECRET;
+}
+
+/**
+ * Only interactive ingress uses this check. Direct SDK clients and the
+ * separately authenticated /__timbal/ endpoints still use service credentials.
+ */
+export async function resolveInteractiveSession(
   timbal: Timbal,
   token: string,
-  projectId: string,
+  projectId?: string,
 ): Promise<ResolvedAuth> {
-  if (projectId) {
-    const { session, project } = await timbal.as(token).getSession({ projectId });
-    return { token, session, project };
+  if (typeof token !== 'string' || !token.trim() || isProjectCredential(token)) {
+    throw new Error('Invalid user credential');
   }
-  // No project scope (e.g. authConfig override without TIMBAL_PROJECT_ID):
-  // validate the token's identity only. A throw here = invalid token.
-  const session = await timbal.as(token).getSession();
-  return { token, session, project: null };
+
+  const client = timbal.as(token);
+  const { session, project } = projectId
+    ? await client.getSession({ projectId })
+    : { session: await client.getSession(), project: null };
+
+  // Exchanged tokens need not carry the project key prefix. The current
+  // /me response omits principal_kind, but service accounts have a reserved
+  // domain. Use the platform-verified identity, never client token claims.
+  const email = session.user_email;
+  if (
+    typeof email !== 'string' ||
+    !email.trim() ||
+    email.trim().toLowerCase().endsWith('@service.timbal.internal') ||
+    ('principal_kind' in session && session.principal_kind !== 'human')
+  ) {
+    throw new Error('Invalid user identity');
+  }
+
+  return { token, session, project };
 }
 
 /**
@@ -96,7 +119,7 @@ export async function resolveTokenFromRequest(
   if (authHeader?.startsWith('Bearer ')) {
     const token = authHeader.slice(7);
     try {
-      return await validateToken(timbal, token, projectId);
+      return await resolveInteractiveSession(timbal, token, projectId);
     } catch (err) {
       console.warn(
         `[auth] ${method} ${path} — bearer token rejected:`,
@@ -108,7 +131,7 @@ export async function resolveTokenFromRequest(
   // Fall back to cookie (browser navigations, or stale Bearer + fresh cookie).
   if (cookieValue) {
     try {
-      return await validateToken(timbal, cookieValue, projectId);
+      return await resolveInteractiveSession(timbal, cookieValue, projectId);
     } catch (err) {
       console.warn(
         `[auth] ${method} ${path} — cookie token rejected:`,

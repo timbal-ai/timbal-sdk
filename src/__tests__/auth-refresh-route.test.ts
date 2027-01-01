@@ -197,9 +197,17 @@ describe('POST /auth/refresh', () => {
   });
 
   test('success sets the access cookie and does not denylist the refresh token', async () => {
-    let n = 0;
-    global.fetch = mock(() => {
-      n += 1;
+    const calls: string[] = [];
+    global.fetch = mock((url: string, init: RequestInit) => {
+      calls.push(String(url));
+      if (String(url) === BASE + '/me') {
+        expect(new Headers(init.headers).get('authorization')).toBe('Bearer new-access');
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: () => Promise.resolve({ session: { user_id: 1, user_email: 'user@example.com' } }),
+        });
+      }
       return Promise.resolve({
         ok: true,
         status: 200,
@@ -220,7 +228,7 @@ describe('POST /auth/refresh', () => {
     expect(setCookie.toLowerCase()).not.toContain('max-age=0');
 
     await elysia.handle(postRefresh(DEAD));
-    expect(n).toBe(2);
+    expect(calls).toEqual([BASE + '/oauth/token', BASE + '/me', BASE + '/oauth/token', BASE + '/me']);
   });
 
   test('does not log the raw refresh token', async () => {

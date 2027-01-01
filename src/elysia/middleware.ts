@@ -7,6 +7,7 @@ import {
   isLocalDev,
 } from '../auth/core';
 import { resolveAuthConfig, resolveAuthMode } from '../auth/config';
+import { resolveLocalApi } from './local-api';
 import { getPrefix } from '../auth/helpers';
 
 const COOKIE_NAME = 'timbal_project_access_token';
@@ -53,7 +54,7 @@ function tokenGate(
   token: string | null,
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   set: any,
-): { error: string } | undefined {
+): { error: string } | Response | undefined {
   if (token) return;
 
   const normalized = path.startsWith('/api/') ? path.slice(4) : path;
@@ -61,11 +62,11 @@ function tokenGate(
   // Browser navigations to pages — redirect to login
   if (normalized.startsWith('/docs') || normalized.startsWith('/api-spec')) {
     const prefix = getPrefix(path);
-    set.status = 302;
-    set.headers = {
-      Location: `${prefix}/auth/login?return_to=${encodeURIComponent(path)}`,
-    };
-    return;
+    // Returning undefined would let Elysia execute the protected handler.
+    return new Response(null, {
+      status: 302,
+      headers: { Location: `${prefix}/auth/login?return_to=${encodeURIComponent(path)}` },
+    });
   }
 
   // API calls — return 401
@@ -109,9 +110,10 @@ export function createAuthMiddleware(timbal: Timbal, options: TimbalAuthOptions 
       // config is authoritative, so we must validate even without
       // TIMBAL_PROJECT_ID — bypass the legacy isLocalDev() short-circuit.
       const enforce = mode === 'platform' && !!authConfig && authConfig.enabled;
-      const auth = await resolveTokenFromRequest(timbal, request, cookieValue, {
-        skipLocalDevBypass: enforce,
-      });
+      const auth = await (
+        resolveLocalApi(timbal, request, options.publicPaths) ??
+        resolveTokenFromRequest(timbal, request, cookieValue, { skipLocalDevBypass: enforce })
+      );
       const scopedTimbal = auth ? timbal.as(auth.token) : timbal;
       return {
         token: auth?.token ?? null,

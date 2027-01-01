@@ -1,4 +1,5 @@
 import { Elysia, t } from 'elysia';
+import { isProjectCredential, resolveInteractiveSession } from '../auth/core';
 import type { Timbal } from '../lib/timbal';
 import type { OAuthProvider } from '../types';
 import type { ProjectAuthConfig, TimbalAuthOptions } from '../auth/types';
@@ -142,7 +143,7 @@ export function createAuthRoutes(
       '/set-token',
       async ({ body, cookie }) => {
         try {
-          const session = await timbal.as(body.access_token).getSession();
+          const { session } = await resolveInteractiveSession(timbal, body.access_token);
           // Set cookie for browser navigations (docs, api-spec)
           setAuthCookie(cookie, body.access_token);
           return { success: true, user: session };
@@ -198,6 +199,10 @@ export function createAuthRoutes(
     .post(
       '/refresh',
       async ({ body, cookie }) => {
+        if (isProjectCredential(body.refresh_token)) {
+          clearAuthCookie(cookie);
+          return oauthTokenError('invalid_grant', 'Invalid refresh token');
+        }
         // Already rejected in this process. Do not call the monolith again,
         // and do not fall back to the project service credential.
         const rejected = getRejectedRefresh(body.refresh_token);
@@ -208,6 +213,7 @@ export function createAuthRoutes(
 
         try {
           const tokens = await timbal.refreshToken(body.refresh_token);
+          await resolveInteractiveSession(timbal, tokens.access_token);
           setAuthCookie(cookie, tokens.access_token);
           return {
             success: true,

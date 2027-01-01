@@ -832,7 +832,44 @@ All other routes are protected automatically. The middleware injects `token`, `t
 app.get("/me", ({ session, project }) => ({ session, project }));
 ```
 
-Always public, no configuration needed: `/`, anything under `/auth/`, `/healthcheck`, and anything under `/__timbal/` (an optional `/api` prefix is stripped before matching). Everything else needs a user token unless listed in `publicPaths`.
+**Project service credentials cannot sign in to an app.** `timbalAuth()` rejects
+project keys and tokens resolving to a service identity for protected routes,
+session cookies, and `/auth/set-token`. Refresh checks the returned access
+token with `/me` before setting a cookie. A valid user cookie can still
+authenticate a request with a rejected bearer.
+
+### Scheduled jobs and service access
+
+Jobs running inside the API can call shared functions directly. When a job
+needs the Elysia handler, dispatch locally with a fixed, trusted route.
+
+```typescript
+import { callLocalApi } from "@timbal-ai/timbal-sdk/elysia";
+
+const response = await callLocalApi(app, "/api/jobs/reconcile", {
+  method: "POST",
+  headers: { "content-type": "application/json" },
+  body: JSON.stringify({ batch: 7 }),
+});
+```
+
+The helper calls `app.handle` in the same process. Only the original request
+object can use the local service identity, once. The middleware checks the
+current project, service user and credential scope with the platform. No
+extra secret is needed and the helper sends no service bearer to the app
+over HTTP. Use the same SDK instance as the receiving middleware. Never
+forward a visitor's choice of route, method or untrusted payload to this
+privileged helper.
+
+**Before upgrading**, migrate any raw project-key HTTP calls to protected
+application routes. This includes callbacks from Python workflows running
+in another process, even when scheduled by the API in the same project.
+Those callers need separate machine authentication or the work must move
+into the API. Server-side SDK calls to the platform are unchanged.
+
+The user gate exempts `/`, `/auth/`, `/healthcheck`, `/__timbal/` and configured
+`publicPaths` (an optional `/api` prefix is stripped). SDK platform endpoints
+enforce their own credential checks.
 
 ### Options
 
@@ -926,6 +963,11 @@ app.use(timbalAuth({
 ```
 
 ### Platform endpoints (`/__timbal/*`)
+
+Keep these routes on the private origin. The SDK rejects cron and config
+refresh under the gateway's public `/api/` prefix, even with the correct
+project bearer. Self-hosted deployments must also restrict direct access to
+the origin and any custom mounts.
 
 Besides user-facing auth, `timbalAuth` mounts a small set of routes the **platform** calls into your app. They are exempt from the user-token gate and instead require `Authorization: Bearer <project service credential>` — the same `TIMBAL_PROJECT_SECRET` the SDK's own client holds, compared in constant time. Anything else is 401. Both are on by default in every auth mode and share the auth plugin's `Timbal` client:
 
