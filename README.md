@@ -832,19 +832,45 @@ All other routes are protected automatically. The middleware injects `token`, `t
 app.get("/me", ({ session, project }) => ({ session, project }));
 ```
 
-**Project service credentials cannot sign in to an app.** `timbalAuth()` rejects
-project keys and tokens resolving to a service identity for protected routes,
-session cookies, and `/auth/set-token`. Refresh checks the returned access
-token with `/me` before setting a cookie. A valid user cookie can still
-authenticate a request with a rejected bearer.
+**Project service credentials cannot sign in to an app.** A project key alone
+or a token exchanged for a service identity cannot authenticate to protected
+application routes. Cookies, `/auth/set-token` and refresh remain user-only.
+A rejected bearer may fall back to a separately verified human cookie.
 
-If an integration sends `TIMBAL_PROJECT_SECRET` to a protected application
-route, migrate it to a dedicated machine endpoint with independent, narrowly
-scoped authentication before upgrading. Keep the route protected until that
-check is in place. Server-side SDK calls and the SDK's own `/__timbal/`
-credential checks continue to work.
+### Same-environment service callbacks
 
-Always public, no configuration needed: `/`, anything under `/auth/`, `/healthcheck`, and anything under `/__timbal/` (an optional `/api` prefix is stripped before matching). Everything else needs a user token unless listed in `publicPaths`.
+Use the server helper for an HTTP call from a scheduled job to its own API.
+Direct function calls and server-side SDK calls to the platform need no changes.
+
+```typescript
+import { fetchProjectApi } from "@timbal-ai/timbal-sdk/elysia";
+
+const response = await fetchProjectApi("/api/jobs/reconcile", {
+  method: "POST",
+  headers: { "content-type": "application/json" },
+  body: JSON.stringify({ batch: 7 }),
+});
+```
+
+The helper signs the request for the canonical deployment host and refuses
+redirects. Pass a trusted path. Never proxy arbitrary visitor input through
+this helper. Updated Python workforce clients sign `service="api"` requests
+automatically when they already carry this environment's project credential.
+The API verifies the signature and checks the current project, service user
+and credential scope with the platform. The handler receives its service
+session for that request only. No browser cookie is issued.
+
+Provision the platform-managed `TIMBAL_CALLBACK_KEY` in the API and calling
+workloads before upgrading the receiver. Upgrade callers and migrate any raw
+bearer-only HTTP callbacks first. Missing signatures fail closed. The gateway
+must forward Authorization, X-Timbal-Callback, Content-Type and the original
+path, query and body. Signed bodies are buffered. Proofs expire after 60 seconds
+and replay detection is per process. Use idempotency keys for operations that
+must run once across replicas. Protect both credentials and redact both headers.
+The SDK's separate `/__timbal/` platform endpoints retain their own credential
+checks.
+
+Always public, no configuration needed: `/`, anything under `/auth/`, `/healthcheck`, and anything under `/__timbal/` (an optional `/api` prefix is stripped before matching). Other protected routes require a user token or a verified service callback unless listed in `publicPaths`.
 
 ### Options
 

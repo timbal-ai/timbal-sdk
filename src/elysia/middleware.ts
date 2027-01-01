@@ -7,6 +7,7 @@ import {
   isLocalDev,
 } from '../auth/core';
 import { resolveAuthConfig, resolveAuthMode } from '../auth/config';
+import { verifyCallback } from '../auth/callback';
 import { getPrefix } from '../auth/helpers';
 
 const COOKIE_NAME = 'timbal_project_access_token';
@@ -78,6 +79,7 @@ export function createAuthMiddleware(timbal: Timbal, options: TimbalAuthOptions 
   const mode = resolveAuthMode(options);
 
   return new Elysia({ name: 'timbal-auth-middleware' })
+    .onRequest(async ({ request }) => { await verifyCallback(request); })
     .derive({ as: 'global' }, async ({ cookie, request }) => {
       const cookieValue = cookie[COOKIE_NAME]?.value as string | undefined;
 

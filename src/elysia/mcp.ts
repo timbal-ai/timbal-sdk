@@ -1,3 +1,4 @@
+import { inheritCallback } from '../auth/callback';
 import { Elysia } from 'elysia';
 import { SDK_VERSION } from '../constants';
 
@@ -533,6 +534,7 @@ export function timbalMcp(options: TimbalMcpOptions = {}): any {
 
     const origin = new URL(incoming.url).origin;
     const request = buildToolRequest(binding, args, origin, incoming);
+    inheritCallback(incoming, request);
     const started = Date.now();
     try {
       const response: Response = await resolveRoot().handle(request);
